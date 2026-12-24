@@ -41,6 +41,18 @@ CONTROLLER_PORT = 17897
 MIXED_PORT = 17896
 EXIT_NAME = '静态IP出口'
 RELAY_NAME = '静态IP机场中转'
+AUTO_RELAY = '自动选择'
+AUTO_PRIMARY_GROUP_BASE = '自动选择:主机场'
+AUTO_BACKUP_GROUP_BASE = '自动选择:备用机场'
+AUTO_PRIMARY_GROUP_PREFIX = '自动选择:主机场:'
+AUTO_BACKUP_GROUP_PREFIX = '自动选择:备用机场:'
+AUTO_PROXY_PREFIX = '__auto__:'
+AUTO_POOL_LIMIT = 256
+AUTO_GROUP_LIMIT = 90
+AUTO_RELAY_CAPABILITY = 'auto_relay_select_v1'
+AUTO_VERSION_KEYS = ('auto_generation', 'network_generation', 'selection_version')
+AUTO_PROBE_TIMEOUT_SECONDS = 110.0
+BUILTIN_ROUTE_NAMES = frozenset({'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL'})
 MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024
 # 一次测完整个订阅：最多 256 个节点、同时 16 个探测，单节点 5 秒超时（实测可用节点均在 3.5 秒内）。
 NODE_DELAY_MAX_NAMES = 256
@@ -381,26 +393,59 @@ def exit_timezone(address):
     return timezone
 
 
-def follow_exit_timezone(address):
-    """把系统时区设为出口 IP 的时区（由网络服务执行，停止连接时自动恢复）；失败只返回提示，不影响连接。"""
+def follow_exit_timezone(address, verified=None):
+    """按出口 IP 设置时区，返回时区名和失败提示。
+
+    :param address: 已验证的出口 IP。
+    :param verified: 自动模式下该 IP 对应的版本字段，手动模式为空。
+    :return: 成功时为时区名和空提示，失败时为空时区名和错误提示。
+    """
     try:
         timezone = exit_timezone(address)
-        service('set_timezone', timezone=timezone)
+        # 服务在设置时区前检查版本，避免查询过程中换网后沿用旧出口。
+        if verified is None:
+            service('set_timezone', timezone=timezone)
+        else:
+            service('set_timezone', timezone=timezone, verified=verified)
+
         return timezone, ''
     except (RuntimeError, ValueError, OSError) as error:
         return '', '时区未能跟随出口：' + str(error)
 
 
 def set_sync_timezone(enabled, address=''):
+    """保存时区跟随开关，返回应用状态和操作提示。
+
+    :param enabled: 是否启用时区跟随。
+    :param address: 手动模式下界面当前显示的出口 IP。
+    :return: 最新服务状态和时区操作提示。
+    """
     preferences = settings()
     preferences['sync_timezone'] = bool(enabled)
     put_json(DATA / 'settings.json', preferences)
-    if not known_service_status().get('running'):
+    live_state = known_service_status()
+    if not live_state.get('running'):
         return {**status(), 'message': '已开启：连接后系统时区将跟随出口。' if enabled else '已关闭时区跟随。'}
     if not enabled:
         service('restore_timezone')
         return {**status(), 'message': '已恢复原系统时区，刷新网页即可生效。'}
-    timezone, warning = follow_exit_timezone(address or preferences.get('last_verified_ip', ''))
+
+    active_cfg = read_json(DATA / 'active.json', None)
+    auto_mode = bool(live_state.get('auto_relay')) or is_auto_config(active_cfg)
+    relay_only = is_relay_only_config(active_cfg)
+    verified = None
+    if auto_mode:
+        # IP 和三个版本字段必须来自同一次验证，不能把界面上次显示的 IP 配给新线路。
+        verified = saved_auto_version(preferences)
+        if not auto_exit_matches(live_state, verified, relay_only):
+            preferences['sync_timezone'] = False
+            put_json(DATA / 'settings.json', preferences)
+            raise RuntimeError('当前中转线路已变化或尚未确认，请先重新检测出口，再同步系统时区。')
+
+    if auto_mode or not address:
+        address = preferences.get('last_verified_ip', '')
+
+    timezone, warning = follow_exit_timezone(address, verified)
     if warning:
         preferences['sync_timezone'] = False
         put_json(DATA / 'settings.json', preferences)
@@ -542,16 +587,30 @@ def node_delay_service_timeout(names):
     return 5 + max(1, rounds) * 6
 
 
-def service(op, config=None, path=None, names=None, timezone=None):
+def service(op, config=None, path=None, names=None, timezone=None, verified=None):
+    """经应用的 XPC 客户端执行指定操作，返回服务响应字典。
+
+    :param op: 服务操作名。
+    :param config: 启动或重载的配置。
+    :param path: 内核只读接口路径。
+    :param names: 手动测速节点名列表。
+    :param timezone: 需要设置的时区名。
+    :param verified: 时区跟随使用的出口验证结果。
+    """
     request = {'op': op}
     if timezone is not None:
         request['timezone'] = timezone
+        if verified is not None:
+            # 只传版本字段，时区设置无需接收公网 IP 和验证详情。
+            request.update({key: verified[key] for key in AUTO_VERSION_KEYS})
+
     if config is not None:
         request['config'] = config
     if path is not None:
         request['path'] = path
     if names is not None:
         request['names'] = names
+
     timeout = 60 if op in ('start', 'apply', 'stop') else (node_delay_service_timeout(names) if op == 'node_delays' else (35 if op in ('set_timezone', 'restore_timezone') else 8))
     result = json.loads(run([executable(), '--service'], json.dumps(request, ensure_ascii=False), timeout=timeout))
     if not result.get('ok'):
@@ -577,6 +636,82 @@ def known_service_status(allow_stopped_error=False):
     if state.get('state_known') is False or (state.get('service_error') and not stopped_with_old_error):
         raise RuntimeError('暂时无法确认独立服务是否运行，请恢复服务连接后重试；未修改网络配置。')
     return state
+
+
+def auto_relay_status():
+    """读取服务内存中的自动选点只读摘要，不触发路由检查或全量代理查询。"""
+    return service('auto_relay_status')
+
+
+def saved_auto_version(preferences):
+    """从设置字典读取出口对应的自动版本。
+
+    :param preferences: 当前用户设置。
+    :return: 配置、网络及选点版本字段，旧设置缺少的字段为 None。
+    """
+    return {key: preferences.get('verified_' + key) for key in AUTO_VERSION_KEYS}
+
+
+def auto_exit_matches(state, verified, relay_only):
+    """判断当前自动线路是否仍能沿用本次出口实测结果。
+
+    :param state: 服务最新的选点摘要。
+    :param verified: 出口验证时的配置、网络及选点版本。
+    :param relay_only: 为真时实际出口还取决于当前中转节点。
+    :return: 当前线路健康且出口对应的版本一致时为真。
+    """
+    # 网络代次从 0 开始，旧记录缺少这个字段时不能当作第 0 代。
+    return (state.get('auto_relay_state') in ('ready', 'degraded')
+            and bool(state.get('auto_generation'))
+            and state['auto_generation'] == verified.get('auto_generation')
+            and state.get('network_generation') is not None
+            and state['network_generation'] == verified.get('network_generation')
+            and (not relay_only or state.get('selection_version') == verified.get('selection_version')))
+
+
+def notify_recheck_auto_relay():
+    """通知服务复测当前活动节点或解除不可用退避；通知失败不掩盖原有检测错误。"""
+    try:
+        service('recheck_auto_relay')
+    except (RuntimeError, OSError, ValueError):
+        pass
+
+
+def ensure_auto_relay_supported(state):
+    """基于同一份服务状态核对自动选点能力，区分未安装、状态未知与旧服务版本。"""
+    if state.get('service_status') == 'notRegistered':
+        raise RuntimeError('请先安装本版本的网络服务，再启动连接。')
+
+    if state.get('state_known') is False:
+        raise RuntimeError('暂时无法确认独立服务是否运行，请恢复服务连接后重试；未修改网络配置。')
+
+    capabilities = state.get('capabilities')
+    if not isinstance(capabilities, list) or AUTO_RELAY_CAPABILITY not in capabilities:
+        raise RuntimeError('当前已安装的网络服务版本不支持自动选择最快中转节点，请重新安装配套版本的网络服务。')
+
+
+def resolve_relay_choice(uid, source_config, preferences, explicit_relay=None):
+    """集中解析订阅中转选择：显式值优先且无效报错，未指定时保留有效历史值，否则默认自动选择。"""
+    names = available_nodes(source_config)
+
+    if explicit_relay is not None and explicit_relay != '':
+        if explicit_relay == AUTO_RELAY:
+            if not names:
+                raise ValueError('当前订阅没有可用节点，无法使用自动选择。')
+            return AUTO_RELAY
+
+        if is_reserved_relay_name(explicit_relay) or explicit_relay not in names:
+            raise ValueError('所选中转节点已不在订阅中，请刷新后重新选择。')
+        return explicit_relay
+
+    saved = (preferences.get('relays') or {}).get(uid, '')
+    if saved == AUTO_RELAY:
+        return AUTO_RELAY if names else ''
+
+    if saved and not is_reserved_relay_name(saved) and saved in names:
+        return saved
+
+    return AUTO_RELAY if names else ''
 
 
 def require_settled():
@@ -745,6 +880,243 @@ NESTED_PROXY_KEYS = {
     'http-opts': {'method', 'path', 'headers'},
     'h2-opts': {'host', 'path'},
 }
+# 与 NetworkPolicy.swift 保持逐字段一致，用于自动池单节点预筛。
+SWIFT_STRING_KEYS = frozenset({
+    'name', 'type', 'server', 'password', 'username', 'uuid', 'cipher', 'sni', 'servername',
+    'client-fingerprint', 'fingerprint', 'network', 'flow', 'encryption', 'packet-encoding',
+    'obfs', 'obfs-password', 'auth', 'auth-str', 'ports', 'mport', 'congestion-controller',
+    'udp-relay-mode',
+})
+SWIFT_BOOL_KEYS = frozenset({'udp', 'tls', 'skip-cert-verify', 'disable-sni', 'reduce-rtt'})
+SWIFT_NUMBER_KEYS = frozenset({
+    'alterId', 'heartbeat-interval', 'hop-interval',
+    'idle-session-check-interval', 'idle-session-timeout', 'min-idle-session',
+})
+HTTP_HEADER_TOKEN_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"
+)
+
+
+def is_clean_string(value, max_bytes=8192, allow_empty=True):
+    """校验字符串 UTF-8 字节上限并排除 Unicode Cc/Cf 控制字符，与 Swift cleanString 对齐。"""
+    if not isinstance(value, str):
+        return False
+
+    if not allow_empty and not value:
+        return False
+
+    if len(value.encode('utf-8')) > max_bytes:
+        return False
+
+    return not any(unicodedata.category(ch) in ('Cc', 'Cf') for ch in value)
+
+
+def is_reserved_relay_name(name):
+    """判断节点名是否命中保留名、内置路由动作或自动分组/内部代理前缀。"""
+    if not isinstance(name, str):
+        return True
+
+    if name in BUILTIN_ROUTE_NAMES:
+        return True
+
+    if name in (EXIT_NAME, RELAY_NAME, AUTO_RELAY, AUTO_PRIMARY_GROUP_BASE, AUTO_BACKUP_GROUP_BASE):
+        return True
+
+    return name.startswith((AUTO_PRIMARY_GROUP_PREFIX, AUTO_BACKUP_GROUP_PREFIX, AUTO_PROXY_PREFIX))
+
+
+def is_canonical_lowercase_uuid(value):
+    """校验 36 位小写规范 UUID，与 Swift 策略解析保持大小写一致。"""
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+
+    try:
+        return str(uuid.UUID(value)) == value
+    except (ValueError, AttributeError):
+        return False
+
+
+def is_auto_config(config):
+    """判断配置是否采用多分组自动选点拓扑。"""
+    return isinstance(config, dict) and isinstance(config.get('proxy-groups'), list) and len(config['proxy-groups']) > 1
+
+
+def is_relay_only_config(config):
+    """判断配置是否为仅中转模式（末条规则指向中转组而非静态出口）。"""
+    rules = config.get('rules') if isinstance(config, dict) else None
+    return isinstance(rules, list) and bool(rules) and rules[-1] == 'MATCH,' + RELAY_NAME
+
+
+def _is_swift_int(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def _is_swift_string_list(value, max_items=32, item_max=1024):
+    return (isinstance(value, list) and len(value) <= max_items
+            and all(is_clean_string(item, max_bytes=item_max) for item in value))
+
+
+def _is_swift_headers(value, allow_arrays):
+    if not isinstance(value, dict) or len(value) > 64:
+        return False
+
+    for header_name, header_val in value.items():
+        if (not isinstance(header_name, str) or not header_name
+                or len(header_name.encode('utf-8')) > 256
+                or not all(ch in HTTP_HEADER_TOKEN_CHARS for ch in header_name)):
+            return False
+
+        if is_clean_string(header_val):
+            continue
+
+        if allow_arrays and _is_swift_string_list(header_val, max_items=16, item_max=8192):
+            continue
+
+        return False
+
+    return True
+
+
+def _is_swift_transport(key, value):
+    allowed = NESTED_PROXY_KEYS.get(key)
+    if not isinstance(value, dict) or allowed is None or not set(value).issubset(allowed):
+        return False
+
+    for field, item in value.items():
+        if field == 'headers':
+            if not _is_swift_headers(item, allow_arrays=(key == 'http-opts')):
+                return False
+            continue
+
+        if field == 'host':
+            if not _is_swift_string_list(item, max_items=32):
+                return False
+            continue
+
+        if field == 'path':
+            if is_clean_string(item):
+                continue
+            if key == 'http-opts' and _is_swift_string_list(item, max_items=32, item_max=8192):
+                continue
+            return False
+
+        if field in ('enable', 'v2ray-http-upgrade', 'v2ray-http-upgrade-fast-open'):
+            if type(item) is not bool:
+                return False
+            continue
+
+        if field == 'max-early-data':
+            if not _is_swift_int(item, 0, 65536):
+                return False
+            continue
+
+        if not is_clean_string(item, max_bytes=16384):
+            return False
+
+    return True
+
+
+def prepare_auto_pool_proxy(node, internal_name):
+    """按 Swift NetworkPolicy 白名单逐节点预筛，返回可直接写入自动池的节点副本或不兼容时返回 None。"""
+    if not isinstance(node, dict) or 'dialer-proxy' in node:
+        return None
+
+    if not is_clean_string(internal_name, max_bytes=512, allow_empty=False):
+        return None
+
+    if not set(node).issubset(PROXY_KEYS) or node.get('type') not in PROXY_TYPES:
+        return None
+
+    server = node.get('server')
+    if not is_clean_string(server, max_bytes=253, allow_empty=False):
+        return None
+
+    if any(ch.isspace() or ch in '/@\\' for ch in server):
+        return None
+
+    raw_port = node.get('port')
+    if isinstance(raw_port, bool):
+        return None
+
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError):
+        return None
+
+    if not 1 <= port <= 65535:
+        return None
+
+    # 字符串端口先转为整数，其他字段按 Swift 策略类型逐项检查。
+    copied = copy.deepcopy(node)
+    copied['name'] = internal_name
+    copied['port'] = port
+
+    for key, value in copied.items():
+        if key == 'port':
+            continue
+
+        if key == 'ip-version':
+            if not isinstance(value, str) or value not in IP_VERSIONS:
+                return None
+            continue
+
+        if key in SWIFT_STRING_KEYS:
+            if not is_clean_string(value):
+                return None
+            continue
+
+        if key in SWIFT_BOOL_KEYS:
+            if type(value) is not bool:
+                return None
+            continue
+
+        if key in SWIFT_NUMBER_KEYS:
+            if not _is_swift_int(value, 0, 2147483647):
+                return None
+            continue
+
+        if key in NESTED_PROXY_KEYS:
+            if not _is_swift_transport(key, value):
+                return None
+            continue
+
+        if key == 'alpn':
+            if not _is_swift_string_list(value, max_items=32, item_max=256):
+                return None
+            continue
+
+        if key in ('up', 'down'):
+            if not (is_clean_string(value, max_bytes=32) or _is_swift_int(value, 0, 2147483647)):
+                return None
+            continue
+
+        return None
+
+    return copied
+
+
+def filtered_subscription(config):
+    """按保留名和内置路由类型过滤原始或历史缓存订阅，保留合法的真实代理对象。"""
+    if not isinstance(config, dict) or not isinstance(config.get('proxies'), list):
+        return {'proxies': []}
+
+    proxies = []
+    seen = set()
+    for node in config['proxies']:
+        if not isinstance(node, dict):
+            continue
+
+        name = node.get('name')
+        if not isinstance(name, str) or not name or is_reserved_relay_name(name) or name in seen:
+            continue
+
+        if node.get('type') in ('direct', 'reject', 'compatible') or 'dialer-proxy' in node:
+            continue
+
+        seen.add(name)
+        proxies.append(node)
+
+    return {'proxies': proxies}
 
 
 def validate_proxy_fields(node):
@@ -784,7 +1156,7 @@ def normalize_subscription(config):
         if not isinstance(node, dict) or not isinstance(node.get('name'), str) or not node.get('type'):
             raise ValueError('订阅中存在格式不完整的节点。')
         name = node['name']
-        if name in (EXIT_NAME, RELAY_NAME):
+        if is_reserved_relay_name(name):
             continue
         if name in names:
             raise ValueError('订阅包含重复的节点名称，请修正后导入。')
@@ -805,9 +1177,122 @@ INFO_NODE_USAGE = re.compile(r'\d+(\.\d+)?\s*[KMGT]i?B\s*[|/]', re.IGNORECASE)
 
 
 def available_nodes(config):
-    names = [item['name'] for item in config.get('proxies', [])]
+    names = [item['name'] for item in filtered_subscription(config).get('proxies', [])]
     return [name for name in names
             if not any(word in name.lower() for word in INFO_NODE_WORDS) and not INFO_NODE_USAGE.search(name)]
+
+
+def _chunk_auto_groups(names, prefix):
+    groups = []
+    for index in range(0, len(names), AUTO_GROUP_LIMIT):
+        chunk = names[index:index + AUTO_GROUP_LIMIT]
+        groups.append({
+            'name': prefix + str(len(groups) + 1),
+            'type': 'select',
+            'proxies': chunk,
+        })
+    return groups
+
+
+def _collect_auto_candidates(uid, raw_config, limit):
+    """从单个订阅缓存提取按序且通过 Swift 策略预筛的自动池候选节点，最多返回 limit 个。"""
+    filtered = filtered_subscription(raw_config)
+    allowed_names = set(available_nodes(filtered))
+    collected = []
+
+    for node in filtered['proxies']:
+        if len(collected) >= limit:
+            break
+
+        orig_name = node['name']
+        if orig_name not in allowed_names:
+            continue
+
+        internal_name = f'{AUTO_PROXY_PREFIX}{uid}:{orig_name}'
+        prepared = prepare_auto_pool_proxy(node, internal_name)
+        if prepared is None:
+            continue
+
+        collected.append(prepared)
+
+    return collected
+
+
+def build_auto_pool(primary_uid, entries=None, cache_overrides=None):
+    """按目标主订阅及本次订阅目录构建确定的主备自动池与固定拓扑，不传入多余目录元数据。
+
+    :param primary_uid: 目标主机场小写规范 UID
+    :param entries: 可选订阅目录快照；未提供时读取磁盘目录
+    :param cache_overrides: 可选按 UID 覆盖的新订阅缓存，供更新事务复用
+    :return: 包含 proxies、proxy_groups、subscription_names 与 warnings 的字典
+    """
+    if not is_canonical_lowercase_uuid(primary_uid):
+        raise ValueError('当前订阅标识不符合自动选择格式要求。')
+
+    catalog = subscriptions() if entries is None else entries
+    overrides = cache_overrides or {}
+    primary_item = next((entry for entry in catalog if entry.get('uid') == primary_uid), None)
+    if primary_item is None:
+        raise ValueError('当前订阅不存在，请刷新列表。')
+
+    primary_raw = overrides[primary_uid] if primary_uid in overrides else cached(primary_item)
+    primary_proxies = _collect_auto_candidates(primary_uid, primary_raw, AUTO_POOL_LIMIT)
+    if not primary_proxies:
+        raise ValueError('当前订阅没有可用于自动选择的有效节点。')
+
+    subscription_names = {primary_uid: str(primary_item.get('name') or '当前订阅')}
+    backup_proxies = []
+    warnings = []
+
+    for item in catalog:
+        uid = item.get('uid', '')
+        if uid == primary_uid:
+            continue
+
+        # 备用池满 256 个后停止读取剩余备用缓存。
+        if len(backup_proxies) >= AUTO_POOL_LIMIT:
+            break
+
+        if not is_canonical_lowercase_uuid(uid):
+            warnings.append('已跳过一个标识异常的备用订阅。')
+            continue
+
+        try:
+            source = overrides[uid] if uid in overrides else read_json(cache_path(item), None)
+        except (OSError, ValueError, TypeError):
+            warnings.append('已跳过缓存无法读取的备用订阅「' + str(item.get('name') or '备用订阅') + '」。')
+            continue
+
+        if not isinstance(source, dict):
+            warnings.append('已跳过缺少缓存的备用订阅「' + str(item.get('name') or '备用订阅') + '」。')
+            continue
+
+        remaining = AUTO_POOL_LIMIT - len(backup_proxies)
+        picked = _collect_auto_candidates(uid, source, remaining)
+        if not picked:
+            warnings.append('已跳过无可用节点的备用订阅「' + str(item.get('name') or '备用订阅') + '」。')
+            continue
+
+        backup_proxies.extend(picked)
+        subscription_names[uid] = str(item.get('name') or '备用订阅')
+
+    primary_groups = _chunk_auto_groups([node['name'] for node in primary_proxies], AUTO_PRIMARY_GROUP_PREFIX)
+    backup_groups = _chunk_auto_groups([node['name'] for node in backup_proxies], AUTO_BACKUP_GROUP_PREFIX)
+    outer_group = {
+        'name': RELAY_NAME,
+        'type': 'select',
+        'proxies': ['REJECT'] + [group['name'] for group in primary_groups + backup_groups],
+    }
+
+    return {
+        'primary_uid': primary_uid,
+        'proxies': primary_proxies + backup_proxies,
+        'proxy_groups': primary_groups + backup_groups + [outer_group],
+        'primary_count': len(primary_proxies),
+        'backup_count': len(backup_proxies),
+        'subscription_names': subscription_names,
+        'warnings': warnings,
+    }
 
 
 def node_digest(node):
@@ -838,9 +1323,10 @@ def cached_node_delays(uid, config):
     records = read_node_delay_cache().get(uid, {})
     if not isinstance(records, dict):
         return {}
+    filtered = filtered_subscription(config)
     result = {}
-    nodes = {node['name']: node for node in config.get('proxies', [])}
-    for name in available_nodes(config):
+    nodes = {node['name']: node for node in filtered.get('proxies', [])}
+    for name in available_nodes(filtered):
         entry = records.get(name)
         if (not valid_node_delay(entry) or entry.get('measurement_version') != NODE_DELAY_MEASUREMENT_VERSION or
                 entry.get('method') != NODE_DELAY_METHOD or
@@ -1026,13 +1512,22 @@ def offline_node_delays(nodes):
 def node_delays(uid, names):
     if (not isinstance(uid, str) or not uid or not isinstance(names, list) or
             not 1 <= len(names) <= NODE_DELAY_MAX_NAMES or
-            any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names)):
+            any(not isinstance(name, str) or not name for name in names) or
+            len(set(names)) != len(names)):
         raise ValueError('延迟检测需要订阅编号和 1–' + str(NODE_DELAY_MAX_NAMES) + ' 个不重复的节点名称。')
+    if any(is_reserved_relay_name(name) for name in names):
+        raise ValueError('只能检测当前订阅中可用的机场节点。')
     require_settled()
-    running = bool(known_service_status(allow_stopped_error=True).get('running'))
+    state = known_service_status(allow_stopped_error=True)
+    running = bool(state.get('running'))
+    # 仅在服务运行且当前配置为自动模式时拦截手动测速；停止后由界面按编辑草稿决定，不读磁盘拦截。
+    if running:
+        active_cfg = read_json(DATA / 'active.json', None)
+        if state.get('auto_relay') or is_auto_config(active_cfg):
+            raise ValueError('自动选择模式运行中不支持手动节点测速。')
     source, digests = node_delay_context(uid, running=running)
     allowed = set(available_nodes(source))
-    if any(name not in allowed or name in (EXIT_NAME, RELAY_NAME) for name in names):
+    if any(name not in allowed or is_reserved_relay_name(name) for name in names):
         raise ValueError('只能检测当前订阅中可用的机场节点。')
     by_name = {node['name']: node for node in source['proxies']}
     response = service('node_delays', names=names) if running else offline_node_delays([by_name[name] for name in names])
@@ -1277,13 +1772,28 @@ def base_rules(rules):
                                       if not rule.startswith(('DOMAIN-SUFFIX,', 'IP-CIDR,', 'IP-CIDR6,', 'PROCESS-PATH-REGEX,', 'DOMAIN-WILDCARD,')) or rule == 'IP-CIDR6,::/0,REJECT,no-resolve']
 
 
-def generate_config(config, profile, relay, preferences):
-    nodes = available_nodes(config)
-    if relay not in nodes:
-        raise ValueError('所选中转节点已不在订阅中，请刷新并重新选择。')
+def generate_config(config, profile, relay, preferences, auto_pool=None):
+    """生成受限内核配置，支持手动单节点或已构建好的主备自动池。"""
     token = preferences.get('controller_secret')
     if not token:
         raise RuntimeError('控制接口尚未初始化。')
+
+    if relay == AUTO_RELAY:
+        pool = auto_pool
+        if pool is None:
+            pool = build_auto_pool(preferences.get('current_subscription_uid', ''))
+
+        proxies = copy.deepcopy(pool['proxies']) + ([static_proxy(profile)] if profile else [])
+        proxy_groups = copy.deepcopy(pool['proxy_groups'])
+    else:
+        filtered = filtered_subscription(config)
+        nodes = available_nodes(filtered)
+        if is_reserved_relay_name(relay) or relay not in nodes:
+            raise ValueError('所选中转节点已不在订阅中，请刷新并重新选择。')
+
+        proxies = numeric_ports(copy.deepcopy(filtered['proxies'])) + ([static_proxy(profile)] if profile else [])
+        proxy_groups = [{'name': RELAY_NAME, 'type': 'select', 'proxies': [relay]}]
+
     # 只在使用静态 IP 时生效；仅中转模式不受此开关影响。
     global_static = bool(profile) and bool(preferences.get('global_static'))
     rules = (GLOBAL_STATIC_RULES[:] if global_static else RULES[:]) if profile else RELAY_ONLY_RULES[:]
@@ -1310,8 +1820,8 @@ def generate_config(config, profile, relay, preferences):
                     'nameserver': ['https://1.1.1.1/dns-query'],
                     'proxy-server-nameserver': [DOMESTIC_DOH],
                     **({'nameserver-policy': policy} if policy else {})},
-            'proxies': numeric_ports(copy.deepcopy(config['proxies'])) + ([static_proxy(profile)] if profile else []),
-            'proxy-groups': [{'name': RELAY_NAME, 'type': 'select', 'proxies': [relay]}],
+            'proxies': proxies,
+            'proxy-groups': proxy_groups,
             'rules': rules}
 
 
@@ -1717,46 +2227,45 @@ def verify_system_dns(deadline):
 
 
 def verify_system_network(expected, web=True):
-    """并行验证系统 TUN 出口、DNS 接管与（可选）HTTPS 网页；全部检测结束后才返回或抛出异常。"""
+    """按默认时限校验预期出口和 DNS。
+
+    :param expected: 预期出口 IP，留空时只检查连通性。
+    :param web: 是否同时检测 HTTPS 网页。
+    :return: 实测 IP 和可选的网页检测结果。
+    """
+    return verify_system_network_until(expected, time.monotonic() + SYSTEM_VERIFY_TOTAL_SECONDS, web)
+
+
+def verify_connection(expected='', deferred=False, *, deadline=None):
+    """验证当前连接，返回实测 IP 与系统路径检测结果。
+
+    :param expected: 可选的预期静态 IP。
+    :param deferred: 连接事务只核实 TUN 和 DNS，代理端口与网页由后台补检。
+    :param deadline: 自动连接重验时共用的单调时钟截止时间。
+    """
     if expected:
         try:
             expected = str(ipaddress.ip_address(expected))
         except ValueError:
             raise ValueError('系统路径检测缺少合法的预期出口 IP。') from None
-    deadline = time.monotonic() + SYSTEM_VERIFY_TOTAL_SECONDS
-    # executor 的上下文退出会等待所有在途 curl 结束，避免回滚期间仍探测旧路由。
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-        exit_check = executor.submit(verify_system_phase, 'system_exit_verification', expected, deadline)
-        dns_check = executor.submit(verify_system_dns, deadline)
-        web_check = executor.submit(verify_system_phase, 'system_web_verification', expected, deadline) if web else None
-        exit_result = exit_check.result()
-        dns_check.result()
-        web_result = web_check.result() if web_check else {}
-    return {**exit_result, **web_result}
 
-
-def verify_connection(expected='', deferred=False):
-    """并行完成连接所需实时检查；不缓存可用性或上一次出口结果。
-
-    deferred=True 用于连接事务：关键路径只核实承载整机流量的 TUN 出口与 DNS 接管，
-    代理端口与 Google 网页检测由界面在连接后执行 deferred_checks。"""
-    if expected:
-        try:
-            expected = str(ipaddress.ip_address(expected))
-        except ValueError:
-            raise ValueError('系统路径检测缺少合法的预期出口 IP。') from None
     if deferred:
-        system_result = verify_system_network(expected, web=False)
+        # 仅由自动连接提供共享截止时间，手动连接沿用默认时限。
+        if deadline is None:
+            system_result = verify_system_network(expected, web=False)
+        else:
+            system_result = verify_system_network_until(expected, deadline, web=False)
+
         actual = system_result.get('ip')
         if not actual or (expected and actual != expected):
             raise RuntimeError('系统路径验证失败：系统 TUN 公网出口与预期静态 IP 不一致。')
         return actual, system_result
-    web = True
+
     # 显式代理与系统 TUN 路径互不依赖；未填写预期出口时也并行执行，事后要求两条路径一致。
     # 任一 future 失败时也必须等待其它检测退出，再允许调用方回滚网络。
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         exit_check = executor.submit(verify_exit)
-        system_check = executor.submit(verify_system_network, expected, web=web)
+        system_check = executor.submit(verify_system_network, expected, web=True)
         actual = exit_check.result()
         if expected and actual != expected:
             raise RuntimeError('实际公网出口与预期静态 IP 不一致。')
@@ -1764,6 +2273,34 @@ def verify_connection(expected='', deferred=False):
     if system_result.get('ip') != actual:
         raise RuntimeError('系统路径验证失败：系统 TUN 公网出口与预期静态 IP 不一致。')
     return actual, system_result
+
+
+def verify_system_network_until(expected, deadline, web=False):
+    """在指定截止时间内并行检测系统网络，返回出口 IP 与可选网页检测结果。
+
+    :param expected: 可选的预期静态 IP。
+    :param deadline: 所有检测共用的单调时钟截止时间。
+    :param web: 是否同时检测 HTTPS 网页。
+    """
+    if expected:
+        try:
+            expected = str(ipaddress.ip_address(expected))
+        except ValueError:
+            raise ValueError('系统路径检测缺少合法的预期出口 IP。') from None
+
+    if deadline <= time.monotonic():
+        raise RuntimeError('系统路径验证失败：检测总时限已到。')
+
+    # 退出上下文会等待所有在途请求结束，避免回滚期间仍探测旧路由。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+        exit_check = executor.submit(verify_system_phase, 'system_exit_verification', expected, deadline)
+        dns_check = executor.submit(verify_system_dns, deadline)
+        web_check = executor.submit(verify_system_phase, 'system_web_verification', expected, deadline) if web else None
+        exit_result = exit_check.result()
+        dns_check.result()
+        web_result = web_check.result() if web_check else {}
+
+    return {**exit_result, **web_result}
 
 
 def await_core(config, timeout=15):
@@ -1783,14 +2320,112 @@ def await_core(config, timeout=15):
     raise RuntimeError('独立内核没有按期进入预期的 TUN 和中转状态。')
 
 
+def await_core_auto(config, applied_state=None, wait_for_selection=True, structure_timeout=15.0, probe_timeout=AUTO_PROBE_TIMEOUT_SECONDS):
+    """检查自动配置的内核结构，返回应用状态或已确认选点的摘要。
+
+    :param config: 待生效的自动配置。
+    :param applied_state: 服务加载配置后的状态。
+    :param wait_for_selection: 内部回滚只检查结构，正常启动还要等待选点。
+    :param structure_timeout: 结构检查的秒数上限。
+    :param probe_timeout: 首轮选点的秒数上限。
+    """
+    relay_only = config['rules'][-1] == 'MATCH,' + RELAY_NAME
+    expected_match = RELAY_NAME if relay_only else EXIT_NAME
+    struct_deadline = time.monotonic() + structure_timeout
+    structure_ready = False
+
+    while time.monotonic() < struct_deadline:
+        try:
+            live = api('/configs', timeout=2)
+            rules_data = api('/rules', timeout=2)
+            rules_list = rules_data.get('rules', []) if isinstance(rules_data, dict) else []
+            last_rule = rules_list[-1] if rules_list and isinstance(rules_list[-1], dict) else {}
+            nodes = api('/proxies', timeout=2).get('proxies', {})
+            exit_matches = (EXIT_NAME in nodes) != relay_only
+            if (live.get('mode') == 'rule'
+                    and live.get('tun', {}).get('enable') is True
+                    and last_rule.get('type') == 'Match'
+                    and last_rule.get('proxy') == expected_match
+                    and exit_matches
+                    and RELAY_NAME in nodes):
+                structure_ready = True
+                break
+        except (RuntimeError, ValueError):
+            pass
+        time.sleep(0.2)
+
+    if not structure_ready:
+        raise RuntimeError('独立内核没有按期进入预期的 TUN 和中转状态。')
+
+    if not wait_for_selection:
+        return applied_state or {}
+
+    # 结构检查耗时可能已超过首节点探测，只带代次标识立刻读取一次最新状态，省去首轮空等。
+    seed = {'auto_generation': str((applied_state or {}).get('auto_generation') or '')}
+    return await_auto_selection(seed, time.monotonic() + probe_timeout)
+
+
+def await_auto_selection(snap, deadline):
+    """等待当前配置选出健康中转，返回已确认的服务摘要。
+
+    :param snap: 首次加载或网络切换时的选点摘要。
+    :param deadline: 单调时钟截止时间，网络切换不重置出口验证预算。
+    """
+    expected_gen = str((snap or {}).get('auto_generation') or '')
+    started = time.monotonic()
+    while True:
+        if snap is None or 'auto_relay_state' not in snap:
+            snap = auto_relay_status()
+
+        if not snap.get('running'):
+            raise RuntimeError('独立内核已退出，自动选点已中止。')
+
+        current_gen = str(snap.get('auto_generation') or '')
+        if expected_gen and current_gen != expected_gen:
+            raise RuntimeError('自动选点配置代次已变化，本次连接已中止。')
+
+        relay_state = str(snap.get('auto_relay_state') or '')
+        if relay_state in ('ready', 'degraded'):
+            return snap
+
+        if relay_state == 'unavailable':
+            raise RuntimeError('当前主机场与备用机场均无可用中转节点，已取消连接。')
+
+        # 仅在 probing 期间继续等待；unknown/inactive 等非探测态立即失败回滚，不空耗 110 秒。
+        if relay_state != 'probing':
+            raise RuntimeError('自动中转探测状态异常，未能确认可用线路，已取消连接。')
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('中转探测未完成，未能按期确认可用中转节点。')
+
+        interval = 0.25 if (time.monotonic() - started) < 3.0 else 0.5
+        time.sleep(min(interval, remaining))
+        snap = None
+
+
 def transaction(config, next_settings, expected='', commit=None, rollback_commit=None, recovering=False):
+    """应用配置并验证出口，成功返回实测结果，失败恢复原配置。
+
+    :param config: 本次内核配置。
+    :param next_settings: 验证成功后保存的设置。
+    :param expected: 可选的预期静态 IP。
+    :param commit: 提交订阅目录的回调。
+    :param rollback_commit: 恢复订阅目录的回调。
+    :param recovering: 是否正在恢复上次未完成的配置。
+    """
     if (DATA / 'pending.json').exists() and not recovering:
         raise RuntimeError('上次配置操作尚未完成，请先恢复上次配置或停止独立服务。')
+
+    auto_mode = is_auto_config(config)
     validate_core(config)
     before = known_service_status()
+    if auto_mode:
+        ensure_auto_relay_supported(before)
     previous = read_json(DATA / 'active.json', None)
     if before.get('running') and previous is None:
         raise RuntimeError('服务运行状态与本地记录不一致，请先停止独立服务再启动。')
+
     backup = DATA / 'backups' / (datetime.datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
     backup.mkdir(parents=True, mode=0o700)
     put_json(backup / 'settings.json', settings())
@@ -1799,30 +2434,72 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
     if previous is not None:
         put_json(backup / 'active.json', previous)
     put_json(DATA / 'pending.json', {'backup': str(backup), 'stage': 'applying', 'created_at': now()})
+
     try:
-        service('apply' if before.get('running') else 'start', config)
-        await_core(config)
-        # 关键路径只等 TUN 出口与 DNS 接管；代理端口与网页连通性由界面在连接后检测并提示。
-        actual, system_check = verify_connection(expected, deferred=True)
+        applied = service('apply' if before.get('running') else 'start', config)
+        verified = {}
+
+        if auto_mode:
+            relay_only = is_relay_only_config(config)
+            selected = await_core_auto(config, applied_state=applied)
+
+            # 换网或仅中转模式换节点后，重选与重验共用首次验证的截止时间。
+            deadline = time.monotonic() + SYSTEM_VERIFY_TOTAL_SECONDS
+            while True:
+                actual, system_check = verify_connection(expected, deferred=True, deadline=deadline)
+                latest = auto_relay_status()
+                if auto_exit_matches(latest, selected, relay_only):
+                    verified = {key: latest[key] for key in AUTO_VERSION_KEYS}
+                    break
+
+                if latest.get('auto_generation') != selected.get('auto_generation'):
+                    raise RuntimeError('验证期间自动配置已变化，未能确认稳定出口。')
+
+                selected = await_auto_selection(latest, deadline)
+        else:
+            await_core(config)
+            # 关键路径只等 TUN 出口与 DNS 接管；代理端口与网页连通性由界面在连接后检测并提示。
+            actual, system_check = verify_connection(expected, deferred=True)
+
         if commit is not None:
             commit()
+
         next_settings = copy.deepcopy(next_settings)
         next_settings['last_verified_ip'] = actual
         next_settings['verified_at'] = now()
+
+        if auto_mode:
+            next_settings.update({'verified_' + key: value for key, value in verified.items()})
+        else:
+            # 切回手动模式时清理自动模式专属字段，保持手动设置结构洁净。
+            next_settings.pop('active_auto_subscriptions', None)
+            for key in AUTO_VERSION_KEYS:
+                next_settings.pop('verified_' + key, None)
+
         put_json(DATA / 'active.json', config)
         put_json(DATA / 'settings.json', next_settings)
         write(DATA / 'last-backup', str(backup))
         (DATA / 'pending.json').unlink(missing_ok=True)
-        return {'ip': actual, 'verified_at': next_settings['verified_at'],
-                'deferred_checks_pending': True,
-                'message': '配置已应用，' + ('静态出口' if config['rules'][-1] == 'MATCH,' + EXIT_NAME else '中转出口') + ('（国内也走静态 IP）' if base_rules(config['rules']) == GLOBAL_STATIC_RULES else '') + '、系统 TUN 与 DNS 接管已验证。' + system_check.get('warning', '')}
+        return {
+            **verified,
+            'ip': actual,
+            'verified_at': next_settings['verified_at'],
+            'deferred_checks_pending': True,
+            'message': '配置已应用，' + ('静态出口' if config['rules'][-1] == 'MATCH,' + EXIT_NAME else '中转出口') + ('（国内也走静态 IP）' if base_rules(config['rules']) == GLOBAL_STATIC_RULES else '') + '、系统 TUN 与 DNS 接管已验证。' + system_check.get('warning', ''),
+        }
     except Exception as error:
+        rollback_note = ''
         try:
             if rollback_commit is not None:
                 rollback_commit()
             if before.get('running'):
-                service('apply', previous)
-                await_core(previous)
+                rb_applied = service('apply', previous)
+                if is_auto_config(previous):
+                    # 内部回滚恢复运行中的旧自动配置时只确认内核/TUN 结构就位，不等待选出健康节点再清理 pending。
+                    await_core_auto(previous, applied_state=rb_applied, wait_for_selection=False)
+                    rollback_note = '（原自动配置已恢复，后台正在重新探测可用中转。）'
+                else:
+                    await_core(previous)
             elif known_service_status().get('running'):
                 service('stop')
             put_json(DATA / 'settings.json', read_json(backup / 'settings.json', {}))
@@ -1835,10 +2512,33 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
             raise RuntimeError('应用失败且自动恢复未完成，请先停止独立服务。恢复记录保存在本机。') from None
         # 只转交本程序产生的错误；不可回显未知异常中的凭据或完整配置。
         message = str(error) if isinstance(error, (RuntimeError, ValueError)) else '保存配置时发生错误。'
-        raise RuntimeError('应用失败，已恢复原配置或停止新启动的服务。' + message) from None
+        raise RuntimeError('应用失败，已恢复原配置或停止新启动的服务。' + rollback_note + message) from None
+
+
+def connection_reply(result):
+    """将事务结果与最新状态合并。
+
+    :param result: 配置事务的出口与线路版本。
+    :return: 当前线路匹配时保留出口结果，否则只返回最新状态。
+    """
+    current = status()
+    # 保存配置、跟随时区期间仍可能换网，不能让事务的旧版本盖掉新状态。
+    if 'auto_generation' in result and not auto_exit_matches(current, result, not current.get('configured_exit')):
+        return {**current, 'message': '配置已应用，线路已变化，请重新检测出口。'}
+
+    return {**result, **current}
 
 
 def select_and_apply(uid=None, profile_id=None, relay=None, start=False, global_static=None, whitelist=None):
+    """按订阅、出口和中转选择保存或应用配置，返回最新状态。
+
+    :param uid: 目标订阅，省略时沿用当前订阅。
+    :param profile_id: 静态出口编号，空字符串表示仅中转。
+    :param relay: 指定的节点名或自动选择。
+    :param start: 是否立即启动连接。
+    :param global_static: 可选的国内流量出口开关。
+    :param whitelist: 可选的直连白名单。
+    """
     require_settled()
     preferences = settings(create=True)
     if global_static is not None:
@@ -1851,29 +2551,42 @@ def select_and_apply(uid=None, profile_id=None, relay=None, start=False, global_
     # None 沿用上次选择；空字符串表示本次明确不使用静态 IP。
     profile_id = preferences.get('selected_profile_id', '') if profile_id is None else profile_id
     profile = chosen_profile(profile_id)
-    names = available_nodes(source)
-    if relay and relay not in names:
-        raise ValueError('所选中转节点已不在订阅中，请刷新后重新选择。')
-    relay = relay or preferences['relays'].get(uid)
-    if relay not in names:
-        relay = names[0] if names else ''
+    relay = resolve_relay_choice(uid, source, preferences, explicit_relay=relay)
+    if not relay:
+        raise ValueError('当前订阅没有可用中转节点，请先更新或切换订阅。')
+
     preferences['current_subscription_uid'] = uid
     preferences['selected_profile_id'] = profile_id
     preferences['relays'][uid] = relay
-    config = generate_config(source, profile, relay, preferences)
-    if not start and not known_service_status().get('running'):
+
+    running = False if start else bool(known_service_status().get('running'))
+    if not start and running and global_static is not None and not profile:
+        # 仅中转模式下开关不改变运行配置，只记住选择，避免无意义的重连与自动池构建。
+        put_json(DATA / 'settings.json', preferences)
+        return {**status(), 'message': '已记住「国内也走静态 IP」设置；选择静态 IP 后生效。'}
+
+    auto_pool = None
+    if relay == AUTO_RELAY:
+        auto_pool = build_auto_pool(uid)
+        config = generate_config(source, profile, AUTO_RELAY, preferences, auto_pool=auto_pool)
+    else:
+        config = generate_config(source, profile, relay, preferences)
+
+    if not start and not running:
         validate_core(config)
         put_json(DATA / 'settings.json', preferences)
         return {**status(), 'message': ('已保存静态 IP 和中转选择' if profile else '已保存中转选择（不使用静态 IP）') + '；点击开始连接后生效。'}
-    if not start and global_static is not None and not profile:
-        # 仅中转模式下开关不改变运行配置，只记住选择，避免无意义的重连。
-        put_json(DATA / 'settings.json', preferences)
-        return {**status(), 'message': '已记住「国内也走静态 IP」设置；选择静态 IP 后生效。'}
+
+    if auto_pool is not None:
+        preferences['active_auto_subscriptions'] = auto_pool['subscription_names']
     result = transaction(config, preferences, profile.get('expected', '') if profile else '')
+    if auto_pool and auto_pool['warnings']:
+        result['message'] += ' ' + ' '.join(auto_pool['warnings'][:2])
     if preferences.get('sync_timezone') and result.get('ip'):
-        timezone, warning = follow_exit_timezone(result['ip'])
+        timezone, warning = follow_exit_timezone(result['ip'], result if auto_pool else None)
         result['message'] += warning or ' 系统时区已跟随出口设为 ' + timezone + '。'
-    return {**status(), **result}
+
+    return connection_reply(result)
 
 
 def set_whitelist(entries, profile_id=None, relay=None):
@@ -1908,7 +2621,7 @@ def warm_file_cache(paths):
 def prewarm(profile_id=None, relay=None):
     """打开应用或改选出口时提前完成本次「开始连接」将用到的内核校验。
 
-    生成与 select_and_apply 完全相同的配置，使连接时校验缓存命中；不写设置、不连接服务、不访问网络。"""
+    生成与 select_and_apply 完全相同的配置，使连接时校验缓存命中；不写设置、不发起外部网络探测，自动模式先核对服务能力。"""
     preferences = settings()
     uid = preferences.get('current_subscription_uid')
     profile_id = preferences.get('selected_profile_id', '') if profile_id is None else profile_id
@@ -1918,11 +2631,23 @@ def prewarm(profile_id=None, relay=None):
     try:
         profile = chosen_profile(profile_id)
         source = cached(subscription(uid))
-        names = available_nodes(source)
-        relay = relay if relay in names else preferences['relays'].get(uid)
-        if relay not in names:
-            relay = names[0] if names else ''
-        cache_hit = validate_core(generate_config(source, profile, relay, preferences))
+        resolved_relay = resolve_relay_choice(uid, source, preferences, explicit_relay=relay)
+        if not resolved_relay:
+            return {'prewarmed': False}
+
+        if resolved_relay == AUTO_RELAY:
+            # 预热阶段缺能力、未注册或状态未知时静默跳过，留待正式连接给出提示。
+            state = service_status()
+            if (state.get('state_known') is False
+                    or state.get('service_status') == 'notRegistered'
+                    or AUTO_RELAY_CAPABILITY not in (state.get('capabilities') or [])):
+                return {'prewarmed': False}
+            pool = build_auto_pool(uid)
+            config = generate_config(source, profile, AUTO_RELAY, preferences, auto_pool=pool)
+        else:
+            config = generate_config(source, profile, resolved_relay, preferences)
+
+        cache_hit = validate_core(config)
     except (RuntimeError, ValueError, OSError, KeyError, TypeError):
         # 预热只是性能优化；任何问题留给真正的连接流程给出明确错误。
         return {'prewarmed': False}
@@ -1940,9 +2665,7 @@ def choose_subscription(uid):
         return select_and_apply(uid=uid)
     # 离线时仅选择，真正接管网络必须由用户点击启动。
     preferences['current_subscription_uid'] = uid
-    nodes = available_nodes(cached(item))
-    if preferences['relays'].get(uid) not in nodes:
-        preferences['relays'][uid] = nodes[0] if nodes else ''
+    preferences['relays'][uid] = resolve_relay_choice(uid, cached(item), preferences)
     put_json(DATA / 'settings.json', preferences)
     return {**status(), 'message': '已选择订阅，独立服务尚未启动。'}
 
@@ -2176,17 +2899,32 @@ def save_subscription(item, config):
     require_settled()
     validate_subscription(config)
     entries = subscriptions()
-    if not any(entry['uid'] == item['uid'] for entry in entries):
+    is_new = not any(entry['uid'] == item['uid'] for entry in entries)
+    if is_new:
         entries.append(item)
     else:
         entries = [item if entry['uid'] == item['uid'] else entry for entry in entries]
     put_json(cache_path(item), config)
     put_json(DATA / 'subscriptions.json', entries)
     preferences = settings(create=True)
+    names = available_nodes(config)
+    changed = False
+
+    # 首次设置当前订阅与写入该 UID 默认值分开处理：新增订阅不抢占已有当前订阅。
     if not preferences['current_subscription_uid']:
         preferences['current_subscription_uid'] = item['uid']
-        names = available_nodes(config)
-        preferences['relays'][item['uid']] = names[0] if names else ''
+        changed = True
+
+    if is_new or item['uid'] not in preferences['relays']:
+        preferences['relays'][item['uid']] = AUTO_RELAY if names else ''
+        changed = True
+    else:
+        resolved = resolve_relay_choice(item['uid'], config, preferences)
+        if preferences['relays'].get(item['uid']) != resolved:
+            preferences['relays'][item['uid']] = resolved
+            changed = True
+
+    if changed:
         put_json(DATA / 'settings.json', preferences)
 
 
@@ -2214,6 +2952,11 @@ def import_subscription(path, name=''):
 
 
 def update_subscription(uid):
+    """更新远程订阅的缓存，运行中的自动配置需重新验证出口。
+
+    :param uid: 要更新的远程订阅 UID。
+    :return: 当前目录状态及更新后的连接结果。
+    """
     require_settled()
     old = subscription(uid)
     if old.get('kind') != 'remote' or not old.get('url'):
@@ -2224,23 +2967,46 @@ def update_subscription(uid):
     item = {**old, 'updated_at': now(), 'cache_id': str(uuid.uuid4()),
             'usage': merge_subscription_usage(old.get('usage'), usage)}
     preferences = settings(create=True)
-    if preferences['current_subscription_uid'] == uid and known_service_status().get('running'):
+    live_state = known_service_status(allow_stopped_error=True)
+    running = bool(live_state.get('running'))
+    active_cfg = read_json(DATA / 'active.json', None) if running else None
+    running_auto = running and is_auto_config(active_cfg)
+
+    if running_auto or (preferences['current_subscription_uid'] == uid and running):
         try:
             profile = chosen_profile(preferences['selected_profile_id'])
         except ValueError:
             raise ValueError('当前静态 IP 已从库中删除，请重新选择后更新。') from None
-        relay = preferences['relays'].get(uid)
-        if relay not in available_nodes(config):
-            raise ValueError('新订阅已移除当前中转节点，已保留旧缓存；请先换中转或停止服务后再更新。')
-        candidate = generate_config(config, profile, relay, preferences)
+
         original_entries = subscriptions()
         new_entries = [item if entry['uid'] == uid else entry for entry in original_entries]
-        # 新缓存不可变；校验成功前不更改 subscriptions.json 指向的版本。
+        next_preferences = copy.deepcopy(preferences)
+        auto_pool = None
+
+        if running_auto:
+            primary_uid = preferences['current_subscription_uid']
+            auto_pool = build_auto_pool(primary_uid, entries=new_entries, cache_overrides={uid: config})
+            candidate = generate_config(config if uid == primary_uid else {}, profile, AUTO_RELAY, preferences, auto_pool=auto_pool)
+            next_preferences['active_auto_subscriptions'] = auto_pool['subscription_names']
+        else:
+            relay = preferences['relays'].get(uid)
+            if relay not in available_nodes(config):
+                raise ValueError('新订阅已移除当前中转节点，已保留旧缓存；请先换中转或停止服务后再更新。')
+            candidate = generate_config(config, profile, relay, preferences)
+
+        # 新缓存不可变；校验与连接验证通过后才切换 subscriptions.json 指针。
         put_json(cache_path(item), config)
-        result = transaction(candidate, preferences, profile.get('expected', '') if profile else '',
+        result = transaction(candidate, next_preferences, profile.get('expected', '') if profile else '',
                              commit=lambda: put_json(DATA / 'subscriptions.json', new_entries),
                              rollback_commit=lambda: put_json(DATA / 'subscriptions.json', original_entries))
-        return {**status(), **result, 'message': '订阅已更新，' + ('静态出口' if profile else '中转出口') + '保持可用。'}
+        result['message'] = '订阅已更新，' + ('静态出口' if profile else '中转出口') + '保持可用。'
+        if auto_pool and auto_pool['warnings']:
+            result['message'] += ' ' + ' '.join(auto_pool['warnings'][:2])
+        if preferences.get('sync_timezone') and result.get('ip'):
+            timezone, warning = follow_exit_timezone(result['ip'], result if running_auto else None)
+            result['message'] += warning or ' 系统时区已跟随出口设为 ' + timezone + '。'
+        return connection_reply(result)
+
     save_subscription(item, config)
     return {**status(), 'message': '订阅已更新并通过内核校验。'}
 
@@ -2344,6 +3110,7 @@ def migrate():
         if source.get('type') not in ('remote', 'local') or not source.get('file'):
             continue
         item = next((entry for entry in entries if entry.get('migrated_uid') == source.get('uid')), None)
+        existed = item is not None
         if item:
             skipped += 1
             config = cached(item)
@@ -2366,7 +3133,13 @@ def migrate():
         choices += [legacy_relays.get(source.get('uid'))]
         choices += [entry.get('now') for entry in source.get('selected', [])]
         names = available_nodes(config)
-        preferences['relays'][item['uid']] = next((choice for choice in choices if choice in names), names[0] if names else '')
+        existing_choice = preferences['relays'].get(item['uid'], '')
+        # 重复迁移保留独立版已有的有效选择；新迁移条目优先有效旧手动选择，否则默认自动选择。
+        if existed and ((existing_choice == AUTO_RELAY and names) or (existing_choice in names)):
+            preferences['relays'][item['uid']] = existing_choice
+        else:
+            matched_legacy = next((choice for choice in choices if choice in names), None)
+            preferences['relays'][item['uid']] = matched_legacy if matched_legacy is not None else (AUTO_RELAY if names else '')
         if source.get('uid') == meta.get('current'):
             preferences['current_subscription_uid'] = item['uid']
     if not preferences['current_subscription_uid'] and entries:
@@ -2398,44 +3171,145 @@ def summary_proxy(config):
             'protocol': 'https' if proxy.get('type') == 'http' and proxy.get('tls') else proxy.get('type', '')}
 
 
+def auto_summary_fields(state, entries, active_auto_subs, running_auto=True):
+    """将服务自动选点状态格式化为前端展示字段，供 status 与 verify 共用。
+
+    :param state: 服务返回的自动选点状态字典。
+    :param entries: 当前订阅列表，用于优先解析实时显示名。
+    :param active_auto_subs: 本代自动池 UID 到订阅名的快照字典。
+    :param running_auto: 当前是否处于运行中的自动模式。
+    :return: 包含 auto_relay_state、活动节点、来源与延迟的字典。
+    """
+    auto_relay_state = str(state.get('auto_relay_state') or 'unknown') if running_auto else 'inactive'
+    exposed_active = running_auto and auto_relay_state in ('ready', 'degraded')
+
+    active_uid = str(state.get('active_subscription_uid') or '') if exposed_active else ''
+    live_sub = next((item for item in entries if item['uid'] == active_uid), None) if active_uid else None
+    cached_name = active_auto_subs.get(active_uid, '') if isinstance(active_auto_subs, dict) else ''
+    active_subscription = (live_sub['name'] if live_sub else (cached_name if isinstance(cached_name, str) else '')) if active_uid else ''
+    raw_delay = state.get('active_relay_delay_ms') if exposed_active else None
+    active_delay = raw_delay if type(raw_delay) is int and 1 <= raw_delay <= NODE_DELAY_MAX_MS else None
+
+    return {
+        'auto_relay_state': auto_relay_state,
+        'active_relay': str(state.get('active_relay') or '') if exposed_active else '',
+        'active_subscription_uid': active_uid,
+        'active_subscription': active_subscription,
+        'active_fallback': bool(state.get('active_fallback')) if exposed_active else False,
+        'active_relay_delay_ms': active_delay,
+    }
+
+
 def status():
+    """返回当前目录、配置与服务状态。
+
+    :return: 脱敏状态字典，自动模式带有配置、网络及选点版本。
+    """
     preferences = settings()
     entries = subscriptions()
     selected = next((item for item in entries if item['uid'] == preferences['current_subscription_uid']), None)
-    config = cached(selected) if selected else {}
+    config = filtered_subscription(cached(selected)) if selected else {'proxies': []}
     state = service_status()
-    active = read_json(DATA / 'active.json', None) if state.get('running') else None
+    running = bool(state.get('running'))
+    active = read_json(DATA / 'active.json', None) if running else None
     selected_profile = next((profile for profile in profiles() if profile['id'] == preferences['selected_profile_id']), None)
-    configured = summary_proxy(active) if state.get('running') else ({key: selected_profile[key] for key in ('server', 'port', 'protocol')} if selected_profile else None)
+    configured = summary_proxy(active) if running else ({key: selected_profile[key] for key in ('server', 'port', 'protocol')} if selected_profile else None)
+
+    relay = resolve_relay_choice(selected['uid'], config, preferences) if selected else ''
+    running_auto = running and (bool(state.get('auto_relay')) if 'auto_relay' in state else is_auto_config(active))
+    auto_relay = running_auto if running else (relay == AUTO_RELAY)
+
+    raw_auto_subs = preferences.get('active_auto_subscriptions') if running_auto else {}
+    active_auto_subs = (
+        {str(k): str(v) for k, v in raw_auto_subs.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(raw_auto_subs, dict) else {}
+    )
+    summary = auto_summary_fields(state, entries, active_auto_subs, running_auto=running_auto)
+
     return {'subscription': selected['name'] if selected else '未选择订阅',
             'subscription_uid': selected['uid'] if selected else '',
             'subscriptions': public_subscriptions(entries, preferences['current_subscription_uid']),
             'subscription_usage': public_subscription_usage(selected.get('usage') if selected else None),
             'nodes': available_nodes(config), 'node_delays': cached_node_delays(selected['uid'], config) if selected else {},
-            'relay': preferences['relays'].get(selected['uid'], '') if selected else '',
+            'relay': relay,
+            'auto_relay': auto_relay,
+            **summary,
+            'active_auto_subscriptions': active_auto_subs,
+            'auto_generation': str(state.get('auto_generation') or '') if running_auto else '',
+            'network_generation': state.get('network_generation') if running_auto else 0,
+            'selection_version': int(state.get('selection_version') or 0) if running_auto else 0,
+            'capabilities': state.get('capabilities') if isinstance(state.get('capabilities'), list) else [],
             'profiles': profiles(), 'selected_profile_id': preferences['selected_profile_id'], 'selected_id': preferences['selected_profile_id'],
             'migrated': bool(preferences.get('migrated_at')), 'global_static': bool(preferences.get('global_static')), 'direct_whitelist': preferences.get('direct_whitelist') or [],
-            'sync_timezone': bool(preferences.get('sync_timezone')), 'browser_language': bool(preferences.get('browser_language')), 'timezone': state.get('timezone', '') if state.get('running') else '', 'service_status': state.get('service_status', 'unavailable'),
-            'running': bool(state.get('running')), 'tun': bool(state.get('tun')),
-            'mode': 'rule' if state.get('running') else 'stopped', 'mixed_port': state.get('mixed_port', MIXED_PORT),
+            'sync_timezone': bool(preferences.get('sync_timezone')), 'browser_language': bool(preferences.get('browser_language')), 'timezone': state.get('timezone', '') if running else '', 'service_status': state.get('service_status', 'unavailable'),
+            'running': running, 'tun': bool(state.get('tun')),
+            'mode': 'rule' if running else 'stopped', 'mixed_port': state.get('mixed_port', MIXED_PORT),
             'configured_exit': configured, 'backup': (DATA / 'last-backup').exists(),
             'recovery_needed': (DATA / 'pending.json').exists(), 'state_known': state.get('state_known', True), 'service_error': state.get('service_error', '')}
 
 
 def verify():
+    """重新实测出口与 TUN 路径。
+
+    :return: 同一线路的实测 IP、时间及自动选点版本。
+    """
     live_state = service_status()
     if not live_state.get('running'):
         raise RuntimeError('独立服务尚未启动，请先启动后检测出口。')
     if not live_state.get('tun'):
         raise RuntimeError('内核运行中，但整机 TUN 路由未生效；请停止后检查其他 VPN。')
+
+    active_cfg = read_json(DATA / 'active.json', None)
+    auto_mode = bool(live_state.get('auto_relay')) or is_auto_config(active_cfg)
+    relay_only = is_relay_only_config(active_cfg)
+
+    if auto_mode:
+        relay_state = str(live_state.get('auto_relay_state') or '')
+        if relay_state == 'probing':
+            raise RuntimeError('正在按需探测中转节点，请稍后再检测出口。')
+
+        if relay_state == 'unavailable':
+            notify_recheck_auto_relay()
+            raise RuntimeError('当前暂无可用中转节点，已触发立即重探，请稍后再检测出口。')
+
+        if relay_state not in ('ready', 'degraded'):
+            notify_recheck_auto_relay()
+            raise RuntimeError('中转状态待确认，请稍后再检测出口。')
+
     preferences = settings(create=True)
     profile = next((entry for entry in profiles() if entry['id'] == preferences['selected_profile_id']), {})
-    address, system_check = verify_connection(profile.get('expected', ''))
+    expected = '' if relay_only else profile.get('expected', '')
+
+    try:
+        address, system_check = verify_connection(expected)
+    except RuntimeError:
+        if auto_mode:
+            notify_recheck_auto_relay()
+        raise
+
+    verified = {}
+    summary = {}
+    if auto_mode:
+        try:
+            after_snap = auto_relay_status()
+        except (RuntimeError, OSError, ValueError):
+            after_snap = {}
+
+        # 即使仍选中同一节点，切换物理网络前后的验证结果也不能混用。
+        if not auto_exit_matches(after_snap, live_state, relay_only):
+            raise RuntimeError('检测期间中转线路已变化，请重新检测出口。')
+
+        verified = {key: after_snap[key] for key in AUTO_VERSION_KEYS}
+        preferences.update({'verified_' + key: value for key, value in verified.items()})
+
+        # 一并返回实测对应的最新活动线路摘要，避免前端受 5 秒心跳延迟误判版本或残留旧状态。
+        summary = auto_summary_fields(after_snap, subscriptions(), preferences.get('active_auto_subscriptions'), running_auto=True)
+
     preferences['last_verified_ip'] = address
     preferences['verified_at'] = now()
     put_json(DATA / 'settings.json', preferences)
-    return {'ip': address, 'verified_at': preferences['verified_at'],
-            'message': '静态出口与系统 TUN 路径验证完成。' + system_check.get('warning', '')}
+    return {**verified, **summary, 'ip': address, 'verified_at': preferences['verified_at'],
+            'message': ('中转出口' if relay_only else '静态出口') + '与系统 TUN 路径验证完成。' + system_check.get('warning', '')}
 
 
 def deferred_proxy_check(verified):
@@ -2510,24 +3384,53 @@ def cancel_background(lock_name, cancel_name, timeout):
 def deferred_checks():
     """连接提交后的补充检测：代理端口出口与 Google 网页并行执行。
 
-    只读，不改配置；失败只提示、不回滚。出口以连接事务记录的实测 IP 为准，不接受界面传入。"""
+    只读，不改配置；失败只提示、不回滚。出口以连接事务记录的实测 IP 为准，不接受界面传入。
+
+    :return: 补检结果，线路变化时标记为 stale。
+    """
     state = service_status()
     if not state.get('running') or not state.get('tun'):
         raise RuntimeError('独立服务未运行或 TUN 未生效，已跳过连接后的补充检测。')
-    verified = settings().get('last_verified_ip', '')
+    preferences = settings()
+    verified = preferences.get('last_verified_ip', '')
     if not verified:
         raise RuntimeError('缺少本次连接的实测出口记录，已跳过连接后的补充检测。')
+
+    active_cfg = read_json(DATA / 'active.json', None)
+    auto_mode = bool(state.get('auto_relay')) or is_auto_config(active_cfg)
+    relay_only = is_relay_only_config(active_cfg)
+
+    # 补检启动前和结束后都要核对线路，防止旧 IP 与新网络的结果混在一起。
+    if auto_mode and not auto_exit_matches(state, saved_auto_version(preferences), relay_only):
+        return {'deferred_checks': {'status': 'stale', 'ip': '', 'message': '中转线路已变化，请重新检测出口。'}}
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         proxy = executor.submit(deferred_proxy_check, verified)
         web = executor.submit(deferred_web_check)
         results = [proxy.result(), web.result()]
+
+    if auto_mode:
+        try:
+            after_snap = auto_relay_status()
+        except (RuntimeError, OSError, ValueError):
+            after_snap = {}
+
+        if not auto_exit_matches(after_snap, state, relay_only):
+            return {'deferred_checks': {'status': 'stale', 'ip': '', 'message': '检测期间中转线路已变化，请重新检测出口。'}}
+
     problems = [result for result in results if result['status'] != 'ok']
-    status = 'ok' if not problems else ('failure' if any(item['status'] == 'failure' for item in problems) else 'warning')
-    return {'deferred_checks': {'status': status, 'ip': verified,
+    check_status = 'ok' if not problems else ('failure' if any(item['status'] == 'failure' for item in problems) else 'warning')
+    if auto_mode and check_status == 'failure':
+        notify_recheck_auto_relay()
+    return {'deferred_checks': {'status': check_status, 'ip': verified,
                                 'message': ' '.join(item['message'] for item in problems if item['message'])}}
 
 
 def restore():
+    """从待恢复记录或上一次备份还原配置。
+
+    :return: 恢复后的状态及运行时验证结果。
+    """
     pointer = DATA / 'last-backup'
     pending = read_json(DATA / 'pending.json', {})
     if not pointer.exists() and not pending.get('backup'):
@@ -2550,14 +3453,36 @@ def restore():
         put_json(DATA / 'subscriptions.json', backup_subscriptions)
         (DATA / 'pending.json').unlink(missing_ok=True)
         return {**status(), 'message': '已恢复到服务未启动的状态。'}
+
+    if not is_auto_config(config):
+        # 恢复旧手动配置时清理历史保留名；若选中的节点本身已成为保留名则提示重选，不静默切自动。
+        groups = config.get('proxy-groups') or []
+        desired = (groups[0].get('proxies') or [''])[0] if groups and isinstance(groups[0], dict) else ''
+        if not desired or is_reserved_relay_name(desired):
+            raise ValueError('备份中选中的中转节点属于当前版本保留名称，无法直接恢复；请重新选择中转节点后再连接。')
+
+        cleaned_proxies = [
+            node for node in config.get('proxies', [])
+            if isinstance(node, dict) and (node.get('name') == EXIT_NAME or not is_reserved_relay_name(node.get('name')))
+        ]
+        if not any(node.get('name') == desired for node in cleaned_proxies):
+            raise ValueError('备份中选中的中转节点不可恢复，请重新选择中转节点后再连接。')
+        config = {**config, 'proxies': cleaned_proxies}
+
     # 控制令牌属于独立服务；当前版本与备份保持一致，避免恢复时失去连接。
     preferences['controller_secret'] = settings(create=True)['controller_secret']
     config['secret'] = preferences['controller_secret']
     current_subscriptions = subscriptions()
-    result = transaction(config, preferences, preferences.get('last_verified_ip', ''),
+    relay_only_auto = is_auto_config(config) and is_relay_only_config(config)
+    expected = '' if relay_only_auto else preferences.get('last_verified_ip', '')
+    result = transaction(config, preferences, expected,
                          commit=lambda: put_json(DATA / 'subscriptions.json', backup_subscriptions),
                          rollback_commit=lambda: put_json(DATA / 'subscriptions.json', current_subscriptions), recovering=True)
-    return {**status(), **result, 'message': '已恢复上次配置并验证出口。'}
+    result['message'] = '已恢复上次配置并验证出口。'
+    if preferences.get('sync_timezone') and result.get('ip'):
+        timezone, warning = follow_exit_timezone(result['ip'], result if is_auto_config(config) else None)
+        result['message'] += warning or ' 系统时区已跟随出口设为 ' + timezone + '。'
+    return connection_reply(result)
 
 
 # 检查更新：读取 GitHub 最新 Release，下载 dmg 并按 Release 公布的 SHA-256 校验；替换应用由界面完成。

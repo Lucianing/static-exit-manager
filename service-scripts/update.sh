@@ -5,7 +5,7 @@ set -eu
 PID=$1
 DMG=$2
 TARGET=$3
-NAME='静态出口管理器独立版.app'
+NAME='静态出口管理器个人版.app'
 MOUNT=$(/usr/bin/mktemp -d /tmp/static-exit-update.XXXXXX)
 finish() {
   status=$?

@@ -87,6 +87,7 @@ struct Subscription: Identifiable, Decodable {
     var uid: String
     var name: String
     var current: Bool?
+    var updated_at: String?
     var usage: SubscriptionUsage?
     var id: String { uid }
 }
@@ -257,6 +258,9 @@ struct ExitLocation: Decodable {
 }
 
 @MainActor final class Model: ObservableObject {
+    static let autoRelayValue = "自动选择"
+    static let autoRelayDisplayTitle = "自动选择（最快节点）"
+
     @Published var profiles: [ExitProfile] = []
     @Published var selected: String?
     @Published var subscriptions: [Subscription] = []
@@ -274,8 +278,26 @@ struct ExitLocation: Decodable {
     private var lastBackgroundLatency: Date?
     @Published var relay = ""
     @Published var activeRelay = ""
+    @Published var autoRelay = false
+    @Published var autoRelayState = "inactive"
+    @Published var activeAutoRelayName = ""
+    @Published var activeSubscriptionUID = ""
+    @Published var activeSubscriptionName = ""
+    @Published var activeFallback = false
+    @Published var activeRelayDelayMs: Int?
+    @Published var activeAutoSubscriptions: [String: String] = [:]
+    @Published var autoGeneration = ""
+    private var networkGeneration = 0
+    @Published var selectionVersion = 0
+    @Published var relayChangedNotice = ""
+    @Published var autoUnavailableBanner = ""
+    @Published var sceneActive = true
     /// 当前保存（连接中即正在使用）的静态 IP；用于区分用户改选与刷新回填。
     private var activeProfileID = ""
+    private var operationVersion = 0
+    private var autoStatusPollTask: Task<Void, Never>?
+    private var autoStatusPollInFlightOpVersion: Int?
+    private var unavailableNoticeKey = ""
     @Published var configuredServer = ""
     @Published var updatePrompt: UpdatePrompt?
     @Published var checkingUpdate = false
@@ -313,12 +335,81 @@ struct ExitLocation: Decodable {
     var selectedProfile: ExitProfile? { profiles.first { $0.id == selected } }
     var selectedSubscription: Subscription? { subscriptions.first { $0.uid == subscriptionUID } }
     var serviceReady: Bool { serviceStatus == "enabled" }
-    var prewarmKey: String { (selected ?? "") + "\n" + relay }
+    var isDraftAutoRelay: Bool { relay == Self.autoRelayValue }
+    var isRunningAutoRelay: Bool { running && autoRelay }
+    var autoRelayHealthy: Bool { ["ready", "degraded"].contains(autoRelayState) }
+    var isRelayOnlyActive: Bool { configuredServer.isEmpty }
+    var manualLatencyAllowed: Bool { isRunningAutoRelay ? false : (!running ? !isDraftAutoRelay : true) }
+
+    /// 订阅无可用节点时保持选项列表为空，不前置加入「自动选择」。
+    var selectorOptionNames: [String] {
+        nodes.isEmpty ? [] : [Self.autoRelayValue] + nodes
+    }
+
+    var selectorOptionTitles: [String] {
+        nodes.isEmpty ? [] : [Self.autoRelayDisplayTitle] + nodes.map { "\($0)  ·  \(nodeDelayLabel($0))" }
+    }
+
+    /// 覆盖目标订阅、选择值、静态出口及主/备订阅缓存版本变化，自动模式下其他订阅更新也会刷新预热。
+    var prewarmKey: String {
+        let versions = subscriptions.map { "\($0.uid):\($0.updated_at ?? "")" }.joined(separator: ",")
+        return "\(subscriptionUID)\n\(selected ?? "")\n\(relay)\n\(versions)"
+    }
+
     var shouldOfferStop: Bool { running || !stateKnown || recoveryNeeded }
-    var connectionVerified: Bool { running && stateKnown && tun && !exitIP.isEmpty && verifiedAt != nil && !error }
+    var hasVerifiedCurrentExit: Bool { !exitIP.isEmpty && (!isRunningAutoRelay || autoRelayHealthy) }
+
+    var connectionVerified: Bool {
+        if isRunningAutoRelay && !autoRelayHealthy {
+            return false
+        }
+        return running && stateKnown && tun && !exitIP.isEmpty && verifiedAt != nil && !error
+    }
+
     var serviceLabel: String {
         if serviceReady { return "网络服务已启用" }
         return "网络服务尚未安装"
+    }
+
+    /// 根据实时订阅列表与本代自动池快照解析当前活动来源名称，区分已从列表删除的订阅。
+    var resolvedActiveSubscription: (name: String, removed: Bool) {
+        guard !activeSubscriptionUID.isEmpty else {
+            return ("", false)
+        }
+
+        if let live = subscriptions.first(where: { $0.uid == activeSubscriptionUID }) {
+            return (live.name, false)
+        }
+
+        if let cached = activeAutoSubscriptions[activeSubscriptionUID], !cached.isEmpty {
+            return (cached, true)
+        }
+
+        if !activeSubscriptionName.isEmpty {
+            return (activeSubscriptionName, true)
+        }
+
+        return ("未知订阅", true)
+    }
+
+    func subscriptionInActiveAutoPool(_ uid: String) -> Bool {
+        isRunningAutoRelay && activeAutoSubscriptions[uid] != nil
+    }
+
+    /// 切换窗口前后台状态：回到前台时先发起一次轻量心跳同步，仅在代次或运行态变化时再拉全量状态。
+    /// - Parameter active: 窗口是否处于活跃状态。
+    func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        if active {
+            refreshServiceStatus()
+            reconcileAutoStatusPolling()
+            if isRunningAutoRelay && stateKnown && !recoveryNeeded && !busy {
+                Task { await self.pollAutoRelayStatusOnce() }
+            }
+            return
+        }
+
+        stopAutoStatusPolling()
     }
 
     func refreshServiceStatus() {
@@ -342,14 +433,19 @@ struct ExitLocation: Decodable {
     }
 
     func load(verify: Bool = true) {
-        // 主动刷新或重新打开时才追加实测；连接事务已返回本次验证结果。
+        // 主动刷新或重新打开时才追加实测；自动模式仅在 ready/degraded 时触发，避免在 probing/unavailable 盲打 REJECT。
         refreshServiceStatus()
         call(["op": "status"]) { ok in
-            if ok && verify && self.running && self.stateKnown && !self.recoveryNeeded { self.call(["op": "verify"]) }
+            let canVerify = !self.isRunningAutoRelay || self.autoRelayHealthy
+            if ok && verify && self.running && self.stateKnown && !self.recoveryNeeded && canVerify {
+                self.call(["op": "verify"])
+            }
             if ok {
                 self.prewarm()
-                self.startLatencySchedule()
-                self.requestBackgroundLatency()
+                if self.manualLatencyAllowed {
+                    self.startLatencySchedule()
+                    self.requestBackgroundLatency()
+                }
             }
         }
     }
@@ -360,8 +456,12 @@ struct ExitLocation: Decodable {
     }
 
     /// 已连接时选中另一个中转节点即切换过去，无需再点「应用所选出口」；后端事务验证出口，失败自动恢复原节点。
-    /// 未连接时只记住选择，仍由用户点「开始连接」接管网络。
+    /// 未连接时只记住选择，草稿切到自动模式时顺带取消在途手测，仍由用户点「开始连接」接管网络。
     func chooseRelay(_ name: String) {
+        if !running && name == Self.autoRelayValue {
+            stopManualLatencyTasks()
+        }
+
         guard running, stateKnown, !recoveryNeeded, !busy, name != activeRelay else { return }
         call(["op": "switch", "id": selected ?? "", "relay": name])
     }
@@ -406,6 +506,9 @@ struct ExitLocation: Decodable {
     }
 
     func nodeDelayHelp(_ name: String) -> String {
+        if name == Self.autoRelayValue {
+            return "自动选择（最快节点）：主机场优先，单次探测超时 5 秒，命中不高于 100 ms 立即采用；主机场全部确认失效后在备用池按顺序查找；稳定期每 60 秒对当前活动单节点保活并结合拨号告警复测，不遍历全机场；全失效后阻断代理并按退避恢复；使用静态 IP 时公网出口不变，仅中转模式换节点可能导致出口变化。"
+        }
         guard let delay = nodeDelays[name] else { return "尚未测速；应用打开期间每 10 分钟自动测速。" }
         return "测试时间 " + delay.testedTime + "；应用打开期间每 10 分钟自动测速。"
     }
@@ -419,16 +522,29 @@ struct ExitLocation: Decodable {
         message = "已取消测速，保留已测结果。"
     }
 
+    private func stopManualLatencyTasks() {
+        latencyTask?.cancel()
+        latencyTask = nil
+        latencyKickoff?.cancel()
+        latencyKickoff = nil
+        testingNodeNames = []
+        latencyProgress = ""
+        testingLatencies = false
+    }
+
     /// 一次请求测完所选节点（后端并发 16、单节点 5 秒）。后台测速静默进行，旧结果保留到新结果到达；
-    /// 不占用 busy，连接、切换或停止会在后端中止它。
+    /// 运行自动模式或离线草稿为自动时禁止启动，避免与自动池探测并发。
     func testNodeLatencies(onlySelected: Bool = false, background: Bool = false) {
+        guard manualLatencyAllowed else { return }
         // 手动点击时恰有后台测速在跑：直接展示它的进度，不重复发起。
         if testingLatencies && !background && latencyProgress.isEmpty { latencyProgress = "正在测速…"; return }
         guard !busy, !testingLatencies, stateKnown, !recoveryNeeded, !subscriptionUID.isEmpty else { return }
         let uid = subscriptionUID
-        var names = onlySelected ? nodes.filter { $0 == relay } : nodes
+        let draftRelay = relay
+        let capturedOpVersion = operationVersion
+        var names = onlySelected ? nodes.filter { $0 == draftRelay } : nodes
         // 当前中转排在最前，结果最先可用。
-        if let index = names.firstIndex(of: relay) { names.insert(names.remove(at: index), at: 0) }
+        if let index = names.firstIndex(of: draftRelay) { names.insert(names.remove(at: index), at: 0) }
         guard !names.isEmpty else { return }
         testingLatencies = true
         if background {
@@ -445,7 +561,8 @@ struct ExitLocation: Decodable {
             latencyProgress = ""
             testingLatencies = false
             latencyTask = nil
-            guard uid == subscriptionUID else { return }
+            // 回填前复核订阅、当前模式及操作版本，防止在途测速覆盖自动模式或切换后的状态。
+            guard uid == subscriptionUID, manualLatencyAllowed, operationVersion == capturedOpVersion else { return }
             if result["ok"] as? Bool == true, result["subscription_uid"] as? String == uid,
                let values: [String: NodeDelay] = decode(result["node_delays"]) {
                 nodeDelays.merge(values) { _, new in new }
@@ -456,25 +573,28 @@ struct ExitLocation: Decodable {
         }
     }
 
-    /// 应用打开期间每 10 分钟后台测速一轮；关闭应用即停止，不安装常驻后台任务。
+    /// 应用打开期间每 10 分钟后台测速一轮；自动模式运行中或离线草稿为自动时跳过。
     private func startLatencySchedule() {
         guard latencySchedule == nil else { return }
         latencySchedule = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 600 * 1_000_000_000)
-                testNodeLatencies(background: true)
+                if manualLatencyAllowed {
+                    testNodeLatencies(background: true)
+                }
             }
         }
     }
 
-    /// 打开应用、换订阅、连接成功或出现未测节点时补测一轮；正在执行其它操作时稍后重试。
+    /// 打开应用、换订阅、连接成功或出现未测节点时补测一轮；自动模式运行中暂停补测。
     private func requestBackgroundLatency() {
+        guard manualLatencyAllowed else { return }
         if let last = lastBackgroundLatency, Date().timeIntervalSince(last) < 60 { return }
         latencyKickoff?.cancel()
         latencyKickoff = Task {
             for _ in 0..<40 {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if Task.isCancelled { return }
+                if Task.isCancelled || !manualLatencyAllowed { return }
                 if !busy && !testingLatencies && stateKnown {
                     testNodeLatencies(background: true)
                     return
@@ -558,9 +678,16 @@ struct ExitLocation: Decodable {
         }
     }
 
+    /// 执行前台操作，按当前连接状态接收结果。
+    /// - Parameters:
+    ///   - request: 后端操作及参数。
+    ///   - completion: 接收本次操作是否成功的回调。
     func call(_ request: [String: Any], completion: ((Bool) -> Void)? = nil) {
         guard !busy else { completion?(false); return }
+
         let op = request["op"] as? String ?? ""
+        operationVersion += 1
+        stopAutoStatusPolling()
         busy = true
         checking = op == "verify"
         error = false
@@ -571,7 +698,7 @@ struct ExitLocation: Decodable {
             "set_sync_timezone": running ? "正在设置系统时区…" : "正在保存设置…",
             "set_whitelist": running ? "正在更新直连白名单并验证…" : "正在保存直连白名单…",
             "set_browser_language": "正在退出 Chrome 并修改语言…",
-            "verify": "正在验证静态出口、系统 DNS 与网页连接…", "import_current": "正在载入当前静态 IP…",
+            "verify": "正在验证出口、系统 DNS 与网页连接…", "import_current": "正在载入当前静态 IP…",
             "import": "正在导入静态 IP…", "save": "正在保存…", "restore": "正在恢复配置…",
             "delete": "正在删除记录…", "start": "正在启动网络连接并验证出口…",
             "stop": "正在停止网络连接…", "migrate": "正在迁移本机订阅和静态 IP…",
@@ -580,53 +707,75 @@ struct ExitLocation: Decodable {
         ]
         activity = labels[op] ?? "正在处理…"
         let clearsExit = ["verify", "start", "stop", "switch", "select_subscription", "restore"].contains(op) || (["set_global_static", "set_whitelist"].contains(op) && running)
-        if clearsExit { clearExitVerification() }
+        if clearsExit {
+            clearExitVerification()
+            relayChangedNotice = ""
+        }
+
         Task {
             let beganAt = ProcessInfo.processInfo.systemUptime
             let result = await backendReply(request)
             checking = false
-            guard result["ok"] as? Bool == true else {
-                let originalError = result["error"] as? String ?? "操作失败。"
+
+            let succeeded = result["ok"] as? Bool == true
+            if succeeded {
+                apply(result, forOp: op)
+            }
+
+            // 检测前已清空出口。若版本不合而丢弃了结果，不能继续显示后台的成功提示。
+            let staleExit = succeeded && op == "verify" && isRunningAutoRelay && exitIP.isEmpty
+            guard succeeded, !staleExit else {
+                let originalError = staleExit ? "线路已变化，请重新检测出口。" : (result["error"] as? String ?? "操作失败。")
+
                 // 失败可能发生在内核已启动之后。重新取实际状态，不以操作前的布尔值判断连接。
                 if op != "status" {
                     activity = "正在确认失败后的连接状态…"
                     let refreshed = await backendReply(["op": "status"])
-                    if refreshed["ok"] as? Bool == true { apply(refreshed) }
+                    if refreshed["ok"] as? Bool == true { apply(refreshed, forOp: "status") }
                     else { markStateUnknown(refreshed["error"] as? String) }
                 } else {
                     markStateUnknown(originalError)
+                }
+                if ["start", "switch", "select_subscription", "update_subscription", "restore"].contains(op)
+                    && originalError.contains("均无可用中转节点") {
+                    autoUnavailableBanner = originalError
                 }
                 refreshServiceStatus()
                 message = originalError
                 error = true
                 busy = false
+                reconcileAutoStatusPolling()
                 completion?(false)
                 reverifyIfCleared(clearsExit && op != "verify")
                 return
             }
-            apply(result)
+
             message = result["message"] as? String ?? ""
             if op == "start" {
                 let elapsed = ProcessInfo.processInfo.systemUptime - beganAt
                 message += String(format: " 本次连接用时 %.1f 秒。", elapsed)
-                requestBackgroundLatency()
+                if manualLatencyAllowed { requestBackgroundLatency() }
             }
             if !serviceError.isEmpty { error = true; if message.isEmpty { message = serviceError } }
             if recoveryNeeded { error = true; if message.isEmpty { message = "上次配置操作未完成，请停止连接后恢复管理。" } }
             busy = false
+            reconcileAutoStatusPolling()
             completion?(true)
             reverifyIfCleared(clearsExit && op != "verify")
         }
     }
 
-    /// 操作前清空了出口检测，但结果没有带回新出口（未改动、失败后恢复等）且仍在连接时，重新实测一次，避免停在「等待检测」。
+    /// 操作前清空了出口检测，但结果没有带回新出口且仍在连接时重新实测；自动模式仅在 ready/degraded 时触发，
+    /// 禁止在内部回滚后的 probing/unavailable/unknown 期间盲打 REJECT 并覆盖真实报错。
     private func reverifyIfCleared(_ cleared: Bool) {
-        guard cleared, running, stateKnown, !recoveryNeeded, exitIP.isEmpty else { return }
+        let canAutoVerify = !isRunningAutoRelay || autoRelayHealthy
+        guard cleared, running, stateKnown, !recoveryNeeded, canAutoVerify, exitIP.isEmpty else { return }
         call(["op": "verify"])
     }
 
     private func markStateUnknown(_ reason: String?) {
         stateKnown = false
+        stopAutoStatusPolling()
         clearExitVerification()
         serviceError = reason ?? "无法确认网络服务状态，请刷新或尝试停止连接。"
     }
@@ -652,12 +801,201 @@ struct ExitLocation: Decodable {
             guard !Task.isCancelled, locationRequestID == requestID, exitIP == ip,
                   running, stateKnown, verifiedAt != nil else { return }
             deferredCheckTask = nil
-            guard let check = result["deferred_checks"] as? [String: Any], check["ip"] as? String == ip,
+            guard let check = result["deferred_checks"] as? [String: Any],
                   let status = check["status"] as? String, status != "ok" else { return }
+            if status == "stale" {
+                clearExitVerification()
+                relayChangedNotice = check["message"] as? String ?? "线路已变化，请重新检测出口"
+                return
+            }
+            guard check["ip"] as? String == ip else { return }
             let detail = check["message"] as? String ?? ""
             if status == "failure" { error = true }
             message += (message.isEmpty ? "" : " ") + "连接后检测：" + (detail.isEmpty ? "未完成。" : detail)
         }
+    }
+
+    /// 更新自动选点状态并维护一次性非模态不可用提示（恢复后清除，退避重试期间不重复弹出）。
+    private func updateAutoRelayState(_ nextState: String) {
+        if nextState == "unavailable" {
+            let key = "\(autoGeneration)-\(selectionVersion)"
+            if autoRelayState != "unavailable" && unavailableNoticeKey != key {
+                autoUnavailableBanner = "暂无可用中转，代理连接可能受阻，正在等待恢复。"
+                unavailableNoticeKey = key
+            }
+            autoRelayState = nextState
+            return
+        }
+
+        if ["ready", "degraded", "inactive"].contains(nextState) {
+            autoUnavailableBanner = ""
+            unavailableNoticeKey = ""
+        }
+
+        autoRelayState = nextState
+    }
+
+    /// 窗口活跃、运行自动模式且无前台操作时，每 5 秒通过本机 XPC 心跳读取服务内存摘要。
+    private func reconcileAutoStatusPolling() {
+        guard sceneActive, isRunningAutoRelay, stateKnown, !recoveryNeeded, !busy else {
+            stopAutoStatusPolling()
+            return
+        }
+
+        guard autoStatusPollTask == nil else {
+            return
+        }
+
+        autoStatusPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5 * 1_000_000_000)
+                if Task.isCancelled { return }
+                await self?.pollAutoRelayStatusOnce()
+            }
+        }
+    }
+
+    private func stopAutoStatusPolling() {
+        autoStatusPollTask?.cancel()
+        autoStatusPollTask = nil
+    }
+
+    /// 比较服务摘要与当前出口所属的配置和网络，仅中转时还要核对节点版本。
+    /// - Parameter result: 完整状态、心跳或出口验证回复。
+    /// - Returns: 回复属于当前出口时为 true。
+    private func matchesAutoExit(_ result: [String: Any]) -> Bool {
+        result["auto_generation"] as? String == autoGeneration
+            && result["network_generation"] as? Int == networkGeneration
+            && (!isRelayOnlyActive || result["selection_version"] as? Int == selectionVersion)
+    }
+
+    /// 判断局部 verify 回复是否属于当前配置代次且版本未倒退，避免 5 秒心跳滞后导致有效验证被拒收。
+    /// - Parameter result: 后端 verify 返回的字段。
+    /// - Returns: 代次匹配且网络/选点版本不旧于本地缓存时为 true。
+    private func acceptsVerifyAutoResult(_ result: [String: Any]) -> Bool {
+        guard let generation = result["auto_generation"] as? String,
+              !generation.isEmpty,
+              generation == autoGeneration,
+              let network = result["network_generation"] as? Int,
+              let selection = result["selection_version"] as? Int else {
+            return false
+        }
+
+        if network < networkGeneration {
+            return false
+        }
+
+        return network > networkGeneration || selection >= selectionVersion
+    }
+
+    /// 同步自动选点版本，在覆盖旧版本前清除失效的出口和在途补检。
+    /// - Parameter result: 服务心跳或后端全量状态，局部回复不更新版本。
+    private func updateAutoVersion(_ result: [String: Any]) {
+        guard let generation = result["auto_generation"] as? String,
+              let network = result["network_generation"] as? Int,
+              let selection = result["selection_version"] as? Int else {
+            return
+        }
+
+        // 窗口失活期间会暂停心跳，回到前台的全量状态可能是换网后的首个通知。
+        if !autoGeneration.isEmpty && !matchesAutoExit(result) {
+            clearExitVerification()
+            relayChangedNotice = "线路已变化，请重新检测出口"
+        }
+
+        autoGeneration = generation
+        networkGeneration = network
+        selectionVersion = selection
+    }
+
+    /// 在后台读取一次 XPC 摘要，只在窗口和前台操作仍匹配时更新活动线路。
+    private func pollAutoRelayStatusOnce() async {
+        guard sceneActive, isRunningAutoRelay, stateKnown, !recoveryNeeded, !busy else {
+            return
+        }
+
+        let capturedOpVersion = operationVersion
+        guard autoStatusPollInFlightOpVersion != capturedOpVersion else {
+            return
+        }
+
+        let capturedGen = autoGeneration
+        autoStatusPollInFlightOpVersion = capturedOpVersion
+
+        let reply = await Task.detached(priority: .utility) {
+            serviceRequest(["op": "auto_relay_status"])
+        }.value
+
+        if autoStatusPollInFlightOpVersion == capturedOpVersion {
+            autoStatusPollInFlightOpVersion = nil
+        }
+
+        guard !Task.isCancelled,
+              sceneActive,
+              !busy,
+              operationVersion == capturedOpVersion,
+              running,
+              stateKnown,
+              autoRelay else {
+            return
+        }
+
+        // 心跳暂时不可读只标为待确认，不触发重连、验证或重载。
+        guard reply["ok"] as? Bool == true else {
+            autoRelayState = "unknown"
+            return
+        }
+
+        let stillRunning = reply["running"] as? Bool ?? false
+        let stillAuto = reply["auto_relay"] as? Bool ?? false
+        guard stillRunning && stillAuto else {
+            stopAutoStatusPolling()
+            load(verify: false)
+            return
+        }
+
+        let incomingGen = reply["auto_generation"] as? String ?? ""
+        if !capturedGen.isEmpty && !incomingGen.isEmpty && incomingGen != capturedGen {
+            stopAutoStatusPolling()
+            load(verify: false)
+            return
+        }
+
+        let incomingState = reply["auto_relay_state"] as? String ?? "unknown"
+        let previousState = autoRelayState
+        updateAutoVersion(reply)
+        updateAutoRelayState(incomingState)
+
+        let exposed = ["ready", "degraded"].contains(incomingState)
+        activeAutoRelayName = exposed ? (reply["active_relay"] as? String ?? "") : ""
+        activeSubscriptionUID = exposed ? (reply["active_subscription_uid"] as? String ?? "") : ""
+        activeFallback = exposed ? (reply["active_fallback"] as? Bool ?? false) : false
+        activeRelayDelayMs = exposed ? (reply["active_relay_delay_ms"] as? Int) : nil
+        // 先清空旧名称再解析新 UID，避免新来源未命中缓存时回退沿用上一个订阅名。
+        activeSubscriptionName = ""
+        activeSubscriptionName = exposed ? resolvedActiveSubscription.name : ""
+
+        if !exposed && previousState != incomingState && isRelayOnlyActive && !exitIP.isEmpty {
+            clearExitVerification()
+        }
+    }
+
+    /// 在确认停止或切回手动模式时清理上一条自动线路的摘要和版本。
+    private func resetRunningAutoSummary() {
+        autoRelayState = "inactive"
+        activeAutoRelayName = ""
+        activeSubscriptionUID = ""
+        activeSubscriptionName = ""
+        activeFallback = false
+        activeRelayDelayMs = nil
+        activeAutoSubscriptions = [:]
+
+        autoGeneration = ""
+        networkGeneration = 0
+        selectionVersion = 0
+        relayChangedNotice = ""
+        autoUnavailableBanner = ""
+        unavailableNoticeKey = ""
     }
 
     /// 打开应用或改选出口时预先完成内核校验，使首次「开始连接」命中校验缓存；不占用操作锁。
@@ -708,7 +1046,11 @@ struct ExitLocation: Decodable {
         }
     }
 
-    private func apply(_ result: [String: Any]) {
+    /// 应用后端返回的状态或局部结果，验证回复不能覆盖更新的线路版本。
+    /// - Parameters:
+    ///   - result: 后端操作返回的字段。
+    ///   - op: 产生结果的操作名。
+    private func apply(_ result: [String: Any], forOp op: String = "") {
         if let values: [ExitProfile] = decode(result["profiles"]) {
             profiles = values
             if !profiles.contains(where: { $0.id == selected }) { selected = nil }
@@ -719,7 +1061,6 @@ struct ExitLocation: Decodable {
             subscriptionUID = value
         }
         if let values: [String: NodeDelay] = decode(result["node_delays"]) { nodeDelays = values }
-        if !nodes.isEmpty && nodes.contains(where: { nodeDelays[$0] == nil }) { requestBackgroundLatency() }
         if let value = result["subscription"] as? String { subscription = value.isEmpty ? "尚未选择订阅" : value }
         if let value = result["tun"] as? Bool { tun = value }
         if let value = result["state_known"] as? Bool { stateKnown = value }
@@ -734,27 +1075,80 @@ struct ExitLocation: Decodable {
         if let value = result["timezone"] as? String { appliedTimezone = value }
         if let value = result["service_status"] as? String, ["enabled", "notRegistered"].contains(value) { serviceStatus = value }
         if let value = result["backup"] as? Bool { hasBackup = value }
-        if let values = result["nodes"] as? [String] {
-            nodes = values
-            activeRelay = result["relay"] as? String ?? ""
-            relay = values.contains(activeRelay) ? activeRelay : (values.first ?? "")
-        }
+
+        // 先更新 configured_exit，使后续 updateAutoVersion 判断 isRelayOnlyActive 时读到本次配置。
         if result["configured_exit"] is NSNull { configuredServer = ""; configuredPort = 0 }
         if let proxy = result["configured_exit"] as? [String: Any] {
             configuredServer = proxy["server"] as? String ?? ""
             configuredPort = proxy["port"] as? Int ?? 0
         }
+
+        // 自动模式字段仅在回包存在对应键时更新，避免 verify/save 等局部响应把自动状态覆盖为 false。
+        if let value = result["auto_relay"] as? Bool { autoRelay = value }
+
+        let canApplyVerifySummary = op != "verify" || !isRunningAutoRelay || acceptsVerifyAutoResult(result)
+        if op == "verify" {
+            // verify 期间心跳已停，若代次一致且版本未倒退，直接同步实测对应的最新版本号与活动线路。
+            if isRunningAutoRelay && canApplyVerifySummary,
+               let network = result["network_generation"] as? Int,
+               let selection = result["selection_version"] as? Int {
+                networkGeneration = network
+                selectionVersion = selection
+            }
+        } else {
+            updateAutoVersion(result)
+        }
+
+        if canApplyVerifySummary {
+            if let value = result["auto_relay_state"] as? String { updateAutoRelayState(value) }
+            if let value = result["active_relay"] as? String { activeAutoRelayName = value }
+            if let value = result["active_subscription_uid"] as? String { activeSubscriptionUID = value }
+            if let value = result["active_subscription"] as? String { activeSubscriptionName = value }
+            if let value = result["active_fallback"] as? Bool { activeFallback = value }
+            if result.keys.contains("active_relay_delay_ms") { activeRelayDelayMs = result["active_relay_delay_ms"] as? Int }
+            if let value = result["active_auto_subscriptions"] as? [String: String] { activeAutoSubscriptions = value }
+        }
+
+        if let values = result["nodes"] as? [String] {
+            nodes = values
+            activeRelay = result["relay"] as? String ?? ""
+            if values.isEmpty {
+                relay = ""
+            } else if activeRelay == Self.autoRelayValue || values.contains(activeRelay) {
+                relay = activeRelay
+            } else {
+                relay = Self.autoRelayValue
+            }
+        }
         if let value = result["selected_profile_id"] as? String { activeProfileID = value }
         if let value = result["selected_id"] as? String {
             selected = profiles.contains(where: { $0.id == value }) ? value : nil
         }
-        if let ip = result["ip"] as? String, !ip.isEmpty, running, stateKnown {
+
+        // 局部验证只接受当前代次且版本未倒退的结果；完整事务回复已带回最新服务版本。
+        if let ip = result["ip"] as? String, !ip.isEmpty, running, stateKnown,
+           !isRunningAutoRelay || (canApplyVerifySummary && autoRelayHealthy && matchesAutoExit(result)) {
             exitIP = ip
             verifiedAt = Date()
+            relayChangedNotice = ""
             loadExitLocation(for: ip)
             if result["deferred_checks_pending"] as? Bool == true { runDeferredChecks(for: ip) }
         }
-        if !running || !stateKnown { clearExitVerification() }
+
+        if !running || !stateKnown {
+            clearExitVerification()
+            if !running && stateKnown {
+                resetRunningAutoSummary()
+            }
+        } else if !autoRelay {
+            resetRunningAutoSummary()
+        }
+
+        if isRunningAutoRelay {
+            stopManualLatencyTasks()
+        } else if manualLatencyAllowed && !nodes.isEmpty && nodes.contains(where: { nodeDelays[$0] == nil }) {
+            requestBackgroundLatency()
+        }
     }
 
     private func decode<T: Decodable>(_ object: Any?) -> T? {
@@ -1100,6 +1494,7 @@ struct ContentView: View {
                     header
                     if !model.serviceReady { serviceNotice }
                     if model.recoveryNeeded || !model.serviceError.isEmpty { recoveryNotice }
+                    if !model.autoUnavailableBanner.isEmpty { autoUnavailableNotice }
                     hero
                     exitSettings
                     library
@@ -1123,7 +1518,7 @@ struct ContentView: View {
                              secondaryButton: .default(Text("在 GitHub 查看")) { NSWorkspace.shared.open(UpdateSource.releasesPage) })
             }
         }
-        .onChange(of: scenePhase) { _, phase in if phase == .active { model.refreshServiceStatus() } }
+        .onChange(of: scenePhase) { _, phase in model.setSceneActive(phase == .active) }
         .onChange(of: model.prewarmKey) { _, _ in model.prewarm() }
         .onChange(of: model.profiles.map { "\($0.id) \($0.name) \($0.server)" }) { _, _ in reconcileSelection() }
         .sheet(isPresented: $adding) { AddView(model: model) }
@@ -1136,7 +1531,7 @@ struct ContentView: View {
                 model.call(["op": "switch", "id": model.selected ?? "", "relay": model.relay])
             }
         } message: {
-            Text("\(model.selectedProfile?.server ?? "不使用静态 IP") · \(model.relay)\n" + (model.running ? "先备份并验证出口，失败恢复原配置。" : "保存静态 IP 和中转节点，点击开始连接后生效。"))
+            Text("\(model.selectedProfile?.server ?? "不使用静态 IP") · \(model.relay == Model.autoRelayValue ? Model.autoRelayDisplayTitle : model.relay)\n" + (model.running ? "先备份并验证出口，失败恢复原配置。" : "保存静态 IP 和中转节点，点击开始连接后生效。"))
         }
         .alert("恢复上次配置？", isPresented: $restoring) {
             Button("取消", role: .cancel) {}
@@ -1213,11 +1608,16 @@ struct ContentView: View {
                     model.call(["op": "delete_subscription", "uid": item.uid]) { ok in if ok { model.load(verify: false) } }
                     subscriptionToDelete = nil
                 }.disabled(!canDeleteSubscription(item))
-            } message: { item in Text("删除本机保存的「\(item.name)」及其节点，不会取消服务商套餐。") }
+            } message: { item in
+                Text(
+                    "删除本机保存的「\(item.name)」及其节点，不会取消服务商套餐。"
+                    + (model.subscriptionInActiveAutoPool(item.uid) ? "\n本次自动连接的备用池仍包含该订阅，当前连接期间可能继续使用其节点，重连后不再生效。" : "")
+                )
+            }
             .alert("从 Clash Verge 迁移配置？", isPresented: $migrating) {
                 Button("取消", role: .cancel) {}
-                Button("迁移到独立版") { model.call(["op": "migrate"]) { ok in if ok { model.load(verify: false) } } }
-            } message: { Text("一次性复制本机订阅和静态 IP。迁移后由独立版保存和管理，日常运行无需 Clash Verge。") }
+                Button("迁移到个人版") { model.call(["op": "migrate"]) { ok in if ok { model.load(verify: false) } } }
+            } message: { Text("一次性复制本机订阅和静态 IP。迁移后由个人版保存和管理，日常运行无需 Clash Verge。") }
     }
 
     private var planCard: some View {
@@ -1363,16 +1763,54 @@ struct ContentView: View {
                action: "停止连接") { model.call(["op": "stop"]) { ok in if ok { model.load(verify: false) } } }
     }
 
+    private var autoUnavailableNotice: some View {
+        notice(icon: "wifi.exclamationmark",
+               title: "暂无可用中转节点",
+               detail: [model.autoUnavailableBanner],
+               action: "知道了") { model.autoUnavailableBanner = "" }
+    }
+
     private var statusBadge: (String, Color, Color, Color) {
         if !model.stateKnown { return ("状态未知", Palette.warningSoft, Palette.warning, Palette.warning) }
+        if model.isRunningAutoRelay {
+            switch model.autoRelayState {
+            case "probing": return ("探测中", Palette.warningSoft, Palette.warning, Palette.warning)
+            case "unavailable": return ("暂无可用中转", Palette.dangerSoft, Palette.danger, Palette.danger)
+            case "unknown": return ("状态待确认", Palette.warningSoft, Palette.warning, Palette.warning)
+            default: break
+            }
+        }
         if model.connectionVerified { return ("已连接", Palette.successSoft, Palette.success, Palette.successDot) }
         if model.running { return ("待验证", Palette.warningSoft, Palette.warning, Palette.warning) }
         return ("未连接", Palette.chip, Palette.text2, Palette.idle)
     }
 
+    private func heroTitleText(showVerifiedIP: Bool) -> String {
+        if showVerifiedIP {
+            return model.exitIP
+        }
+
+        if !model.stateKnown {
+            return "状态待确认"
+        }
+
+        if model.isRunningAutoRelay {
+            switch model.autoRelayState {
+            case "probing": return "正在探测中转"
+            case "unavailable": return "暂无可用中转"
+            case "unknown": return "中转状态待确认"
+            default: break
+            }
+        }
+
+        return model.running ? "等待检测" : "尚未连接"
+    }
+
     private var hero: some View {
         let badge = statusBadge
-        let hasIP = !model.exitIP.isEmpty
+        let showVerifiedIP = model.hasVerifiedCurrentExit
+        let titleText = heroTitleText(showVerifiedIP: showVerifiedIP)
+
         return VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .bottom, spacing: 20) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -1383,14 +1821,15 @@ struct ContentView: View {
                         .background(badge.1, in: Capsule())
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
-                            Text("当前公网出口").font(.system(size: 13)).foregroundStyle(Palette.text3)
+                            Text(model.isRunningAutoRelay && model.isRelayOnlyActive ? "上次实测公网出口" : "当前公网出口")
+                                .font(.system(size: 13)).foregroundStyle(Palette.text3)
                             if model.checking { ProgressView().controlSize(.mini) }
                         }
                         HStack(spacing: 10) {
-                            Text(hasIP ? model.exitIP : (!model.stateKnown ? "状态待确认" : (model.running ? "等待检测" : "尚未连接")))
-                                .font(.system(size: 36, weight: hasIP ? .medium : .semibold, design: hasIP ? .monospaced : .default))
+                            Text(titleText)
+                                .font(.system(size: 36, weight: showVerifiedIP ? .medium : .semibold, design: showVerifiedIP ? .monospaced : .default))
                                 .textSelection(.enabled).lineLimit(1).minimumScaleFactor(0.7)
-                            if hasIP {
+                            if showVerifiedIP {
                                 Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(model.exitIP, forType: .string) } label: {
                                     Image(systemName: "doc.on.doc").frame(width: 28, height: 28).contentShape(Rectangle())
                                 }.buttonStyle(.plain).foregroundStyle(Palette.text3).help("复制出口 IP").accessibilityLabel("复制出口 IP")
@@ -1438,10 +1877,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var heroDetail: some View {
-        if model.exitIP.isEmpty {
-            Text(model.checking ? "正在通过当前线路检测…" : (!model.stateKnown ? "无法确认连接状态，请刷新或停止连接" : (model.running ? "检测后显示实际公网出口" : "选择订阅与中转节点（静态 IP 可选），然后开始连接")))
-                .font(.system(size: 13)).foregroundStyle(Palette.text2)
-        } else {
+        if model.hasVerifiedCurrentExit {
             HStack(spacing: 6) {
                 Image(systemName: "mappin.and.ellipse").foregroundStyle(Palette.accent)
                 Text(model.loadingExitLocation ? "正在查询地点…" : (model.exitLocation?.label ?? "地点暂不可用"))
@@ -1450,6 +1886,27 @@ struct ContentView: View {
                 if model.exitLocation?.status == "stale" { Text("历史缓存").foregroundStyle(Palette.text3) }
                 if let at = model.verifiedAt { Text("· 已实测 \(at.formatted(date: .omitted, time: .standard))").foregroundStyle(Palette.text3) }
             }.font(.system(size: 13)).foregroundStyle(Palette.text2)
+        } else if model.isRunningAutoRelay && !model.autoRelayHealthy {
+            // 自动模式处于探测、阻断或待确认时优先显示链路状态，避免被切入 REJECT 触发的 relayChangedNotice 遮挡。
+            switch model.autoRelayState {
+            case "probing":
+                Text("正在按需探测中转节点").font(.system(size: 13)).foregroundStyle(Palette.text2)
+            case "unavailable":
+                Text(model.configuredServer.isEmpty
+                     ? "暂无可用中转，代理连接可能受阻，正在等待恢复"
+                     : "已配置静态出口 \(model.configuredServer)（可用性待确认）· 暂无可用中转，正在等待恢复")
+                    .font(.system(size: 13)).foregroundStyle(Palette.warning)
+            default:
+                Text(model.configuredServer.isEmpty
+                     ? "中转状态待确认"
+                     : "已配置静态出口 \(model.configuredServer)（可用性待确认）· 中转状态待确认")
+                    .font(.system(size: 13)).foregroundStyle(Palette.warning)
+            }
+        } else if !model.relayChangedNotice.isEmpty {
+            Text(model.relayChangedNotice).font(.system(size: 13)).foregroundStyle(Palette.warning)
+        } else {
+            Text(model.checking ? "正在通过当前线路检测…" : (!model.stateKnown ? "无法确认连接状态，请刷新或停止连接" : (model.running ? "检测后显示实际公网出口" : "选择订阅与中转节点（静态 IP 可选），然后开始连接")))
+                .font(.system(size: 13)).foregroundStyle(Palette.text2)
         }
     }
 
@@ -1472,22 +1929,40 @@ struct ContentView: View {
         }.frame(width: 400, height: 400).opacity(0.09).allowsHitTesting(false).accessibilityHidden(true)
     }
 
-    /// 中转节点独占一行，完整显示节点名；右侧测当前节点或全部节点延迟。
+    /// 中转节点独占一行，自动模式展示当前实际线路与延迟状态；手动模式右侧提供节点测速。
     private var nodeSelector: some View {
+        let isAutoSelected = model.isDraftAutoRelay
         let delay = model.nodeDelays[model.relay]
-        let testable = !model.busy && !model.subscriptionUID.isEmpty && !model.nodes.isEmpty && model.stateKnown && !model.recoveryNeeded
+        let testable = model.manualLatencyAllowed && !model.busy && !model.subscriptionUID.isEmpty && !model.nodes.isEmpty && model.stateKnown && !model.recoveryNeeded
+        let source = model.resolvedActiveSubscription
         return HStack(spacing: 10) {
             ZStack {
                 HStack(spacing: 12) {
-                    Image(systemName: "server.rack").font(.system(size: 15)).foregroundStyle(Palette.accent)
+                    Image(systemName: isAutoSelected ? "bolt.horizontal.circle" : "server.rack")
+                        .font(.system(size: 15)).foregroundStyle(Palette.accent)
                         .frame(width: 34, height: 34).background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 9))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("中转节点 · 点击切换").font(.system(size: 11)).foregroundStyle(Palette.text3)
-                        Text(model.relay.isEmpty ? "请选择订阅和节点" : model.relay)
+                        HStack(spacing: 6) {
+                            Text(isAutoSelected ? "中转节点 · 自动选择（主机场优先）" : "中转节点 · 点击切换")
+                                .font(.system(size: 11)).foregroundStyle(Palette.text3)
+                            if model.isRunningAutoRelay && model.autoRelayHealthy && model.activeFallback {
+                                Text("备用").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.warning)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Palette.warningSoft, in: RoundedRectangle(cornerRadius: 5)).fixedSize()
+                            }
+                            if model.isRunningAutoRelay && model.autoRelayHealthy && source.removed {
+                                Text("已从订阅列表移除").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.text2)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(Palette.chip, in: RoundedRectangle(cornerRadius: 5)).fixedSize()
+                            }
+                        }
+                        Text(nodeSelectorPrimaryTitle(sourceName: source.name))
                             .font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     }
                     Spacer(minLength: 8)
-                    if !model.relay.isEmpty {
+                    if isAutoSelected {
+                        autoRelayStatusPill
+                    } else if !model.relay.isEmpty {
                         Label(model.nodeDelayLabel(model.relay), systemImage: "waveform.path.ecg")
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .foregroundStyle(delay?.status == "ok" ? Palette.success : Palette.text3)
@@ -1499,25 +1974,105 @@ struct ContentView: View {
                     .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(nodeSelectorHovered && !model.busy ? Palette.accent.opacity(0.6) : Palette.border))
                     .accessibilityHidden(true)
-                NodeSelectorControl(names: model.nodes,
-                                    titles: model.nodes.map { "\($0)  ·  \(model.nodeDelayLabel($0))" },
+                NodeSelectorControl(names: model.selectorOptionNames,
+                                    titles: model.selectorOptionTitles,
                                     selection: $model.relay,
-                                    enabled: !model.busy && !model.nodes.isEmpty,
+                                    enabled: !model.busy && !model.selectorOptionNames.isEmpty,
                                     onChoose: { model.chooseRelay($0) })
             }.frame(height: 54)
                 .onHover { nodeSelectorHovered = $0 }
-                .opacity(model.busy || model.nodes.isEmpty ? 0.5 : 1)
-                .help(model.relay.isEmpty ? "先选择机场订阅，再选择中转节点" : model.relay + "\n" + model.nodeDelayHelp(model.relay))
+                .opacity(model.busy || model.selectorOptionNames.isEmpty ? 0.5 : 1)
+                .help(model.relay.isEmpty ? "先选择机场订阅，再选择中转节点" : (isAutoSelected ? model.nodeDelayHelp(Model.autoRelayValue) : model.relay + "\n" + model.nodeDelayHelp(model.relay)))
             if !model.latencyProgress.isEmpty {
                 ProgressView().controlSize(.small)
                 Text(model.latencyProgress).font(.system(size: 12).monospacedDigit()).foregroundStyle(Palette.text2).fixedSize()
                 Button("取消测速") { model.cancelLatencyTest() }.buttonStyle(PanelButtonStyle(kind: .secondary, height: 40))
             } else {
                 Button { model.testNodeLatencies(onlySelected: true) } label: { Label("测当前节点", systemImage: "speedometer") }
-                    .buttonStyle(PanelButtonStyle(kind: .secondary, height: 40)).disabled(!testable || model.relay.isEmpty)
+                    .buttonStyle(PanelButtonStyle(kind: .secondary, height: 40)).disabled(!testable || model.relay.isEmpty || isAutoSelected)
                 Button { model.testNodeLatencies() } label: { Label("测全部节点", systemImage: "arrow.clockwise") }
                     .buttonStyle(PanelButtonStyle(kind: .tinted, height: 40)).disabled(!testable)
-                    .help("测速全部节点；应用打开期间每 10 分钟也会自动测速。")
+                    .help(model.manualLatencyAllowed ? "测速全部节点；应用打开期间每 10 分钟也会自动测速。" : "自动选择模式下由服务按需探测，手动测速已暂停。")
+            }
+        }
+    }
+
+    private func nodeSelectorPrimaryTitle(sourceName: String) -> String {
+        if model.relay.isEmpty {
+            return "请选择订阅和节点"
+        }
+
+        if !model.isDraftAutoRelay {
+            return model.relay
+        }
+
+        if !model.isRunningAutoRelay {
+            return Model.autoRelayDisplayTitle
+        }
+
+        switch model.autoRelayState {
+        case "probing":
+            return "正在按需探测中转节点"
+        case "unavailable":
+            return "暂无可用中转，代理连接可能受阻，正在等待恢复"
+        case "unknown":
+            return "中转状态待确认"
+        case "ready", "degraded":
+            if !model.activeAutoRelayName.isEmpty {
+                let prefix = sourceName.isEmpty ? "" : "\(sourceName) · "
+                return "当前：\(prefix)\(model.activeAutoRelayName)"
+            }
+            return Model.autoRelayDisplayTitle
+        default:
+            return Model.autoRelayDisplayTitle
+        }
+    }
+
+    @ViewBuilder private var autoRelayStatusPill: some View {
+        if !model.isRunningAutoRelay {
+            Text("按需探测")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Palette.text3)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(Palette.chip, in: Capsule()).fixedSize()
+        } else {
+            switch model.autoRelayState {
+            case "ready":
+                if let delay = model.activeRelayDelayMs {
+                    Label("\(delay) ms · 已达标", systemImage: "waveform.path.ecg")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Palette.success)
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(Palette.successSoft, in: Capsule()).fixedSize()
+                }
+            case "degraded":
+                if let delay = model.activeRelayDelayMs {
+                    Label("\(delay) ms · 可用但较慢", systemImage: "waveform.path.ecg")
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Palette.warning)
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(Palette.warningSoft, in: Capsule()).fixedSize()
+                }
+            case "probing":
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("探测中").font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(Palette.warning)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(Palette.warningSoft, in: Capsule()).fixedSize()
+            case "unavailable":
+                Text("已阻断等待恢复")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.danger)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Palette.dangerSoft, in: Capsule()).fixedSize()
+            default:
+                Text("待确认")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.warning)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Palette.warningSoft, in: Capsule()).fixedSize()
             }
         }
     }
@@ -2026,7 +2581,7 @@ struct ManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = Model()
     var body: some Scene {
-        Window("静态出口管理器 · 独立版", id: "main") { ContentView(model: model) }
+        Window("静态出口管理器 · 个人版", id: "main") { ContentView(model: model) }
             .defaultSize(width: 1180, height: 880)
             .windowResizability(.contentMinSize)
             .commands {

@@ -3,8 +3,8 @@
 # 用法：./build.sh [目标目录]，默认安装到 ~/Applications。
 set -eu
 cd "$(dirname "$0")"
-VERSION=0.3.21
-BUILD=26
+VERSION=0.3.22
+BUILD=27
 DEST="${1:-$HOME/Applications}"
 # 独立 Python 来自 uv 管理的 python-build-standalone；也可用 PYTHON_HOME 指定解压后的根目录。
 PYTHON_HOME="${PYTHON_HOME:-$(dirname "$(dirname "$(realpath "$(uv python find --managed-python 3.12)")")")}"
@@ -15,7 +15,7 @@ if [[ ! -x vendor/mihomo ]]; then gunzip -c vendor/mihomo.gz > vendor/mihomo; ch
 [[ "$(shasum -a 256 vendor/mihomo | cut -d ' ' -f 1)" == "$(sed -n 's/.*"mihomo": "\([0-9a-f]*\)".*/\1/p' vendor/manifest.json)" ]] || { print -u2 "vendor/mihomo 校验失败"; exit 1; }
 STAGE=$(mktemp -d /tmp/static-exit-standalone.XXXXXX)
 trap 'rm -rf "$STAGE"' EXIT
-APP="$STAGE/静态出口管理器独立版.app"
+APP="$STAGE/静态出口管理器个人版.app"
 RES="$APP/Contents/Resources"
 mkdir -p "$APP/Contents/MacOS" "$RES/geodata" "$RES/service" "$RES/pylib"
 cp App.swift "$STAGE/main.swift"
@@ -50,7 +50,7 @@ sed -i '' "s|$PYTHON_HOME|$NEUTRAL|g" "$PY/lib/python3.12/_sysconfigdata__darwin
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>CFBundleExecutable</key><string>StaticExitManager</string><key>CFBundleIdentifier</key><string>local.staticexit.standalone</string><key>CFBundleName</key><string>静态出口管理器独立版</string><key>CFBundleIconFile</key><string>AppIcon</string><key>CFBundleVersion</key><string>$BUILD</string><key>CFBundleShortVersionString</key><string>$VERSION</string><key>LSMinimumSystemVersion</key><string>14.0</string><key>NSHighResolutionCapable</key><true/></dict></plist>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>StaticExitManager</string><key>CFBundleIdentifier</key><string>local.staticexit.standalone</string><key>CFBundleName</key><string>静态出口管理器个人版</string><key>CFBundleIconFile</key><string>AppIcon</string><key>CFBundleVersion</key><string>$BUILD</string><key>CFBundleShortVersionString</key><string>$VERSION</string><key>LSMinimumSystemVersion</key><string>14.0</string><key>NSHighResolutionCapable</key><true/></dict></plist>
 PLIST
 cat > "$RES/service/local.staticexit.network.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -72,7 +72,7 @@ find "$RES" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -u+x \) -print0 
 done
 codesign --force --sign - "$APP"
 mkdir -p "$DEST"
-rm -rf "$DEST/静态出口管理器独立版.app"
-ditto --norsrc --noextattr --noqtn "$APP" "$DEST/静态出口管理器独立版.app"
-codesign --verify --deep --strict "$DEST/静态出口管理器独立版.app"
-print "$DEST/静态出口管理器独立版.app"
+rm -rf "$DEST/静态出口管理器个人版.app"
+ditto --norsrc --noextattr --noqtn "$APP" "$DEST/静态出口管理器个人版.app"
+codesign --verify --deep --strict "$DEST/静态出口管理器个人版.app"
+print "$DEST/静态出口管理器个人版.app"

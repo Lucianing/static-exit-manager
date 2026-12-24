@@ -19,7 +19,7 @@ def main():
     args = parser.parse_args()
     if not args.run_live:
         parser.error('需显式添加 --run-live 才会实际连接。')
-    app = Path.home() / 'Applications/静态出口管理器独立版.app'
+    app = Path.home() / 'Applications/静态出口管理器个人版.app'
     executable = app / 'Contents/MacOS/StaticExitManager'
     spec = importlib.util.spec_from_file_location('measured_backend', args.backend)
     backend = importlib.util.module_from_spec(spec)

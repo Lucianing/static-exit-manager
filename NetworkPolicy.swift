@@ -128,42 +128,183 @@ let nodeDelayMaxNames = 256
 let nodeDelayConcurrency = 16
 let nodeDelayTimeoutMilliseconds = 5000
 
-// 延迟探测只接受已由服务规范化并正在运行的机场节点，不能探测组或指定外部 URL。
+// 自动选点拓扑与保留名常量，与后端配置生成保持一致。
+let autoRelayChoice = "自动选择"
+let relayGroupName = "静态IP机场中转"
+let staticExitName = "静态IP出口"
+let autoPrimaryGroupBase = "自动选择:主机场"
+let autoBackupGroupBase = "自动选择:备用机场"
+let autoPrimaryGroupPrefix = "自动选择:主机场:"
+let autoBackupGroupPrefix = "自动选择:备用机场:"
+let autoProxyPrefix = "__auto__:"
+let autoPoolLimit = 256
+let autoGroupLimit = 90
+let autoMaxGroupsPerPool = 3
+let autoDelayThresholdMilliseconds = 100
+let autoRelayCapability = "auto_relay_select_v1"
+
+private let builtInRouteNames: Set<String> = [
+    "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"
+]
+
+private let allowedIPVersions: Set<String> = [
+    "dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer"
+]
+
+/// 自动选点池中的单个候选节点描述，供服务侧按池与顺序调度。
+struct AutoRelayCandidate: Equatable {
+    let internalName: String
+    let originalName: String
+    let subscriptionUID: String
+    let groupName: String
+    let isBackup: Bool
+    let order: Int
+}
+
+/// 自动选点拓扑中的单个 select 子组描述。
+struct AutoRelaySubgroup: Equatable {
+    let name: String
+    let isBackup: Bool
+    let members: [String]
+}
+
+/// 已通过白名单校验的自动选点拓扑计划，不随内核 JSON 下发。
+struct AutoRelayPlan: Equatable {
+    let primarySubscriptionUID: String
+    let outerGroupName: String
+    let outerMembers: [String]
+    let subgroups: [AutoRelaySubgroup]
+    let primaryCandidates: [AutoRelayCandidate]
+    let backupCandidates: [AutoRelayCandidate]
+    let candidateByInternalName: [String: AutoRelayCandidate]
+    let subgroupMembersByName: [String: [String]]
+}
+
+/// 自动选点单节点探测的分类结果。
+enum AutoDelayProbeOutcome: Equatable {
+    case ok(delayMs: Int)
+    case failed
+    case unknown
+}
+
+/// 判断原始节点名是否命中保留名、内置动作或自动分组/内部代理前缀。
+/// - Parameter name: 待检查的原始节点名
+/// - Returns: 命中任意保留规则时返回 true
+func isReservedRelayName(_ name: String) -> Bool {
+    if builtInRouteNames.contains(name) {
+        return true
+    }
+
+    if [staticExitName, relayGroupName, autoRelayChoice, autoPrimaryGroupBase, autoBackupGroupBase].contains(name) {
+        return true
+    }
+
+    return name.hasPrefix(autoPrimaryGroupPrefix)
+        || name.hasPrefix(autoBackupGroupPrefix)
+        || name.hasPrefix(autoProxyPrefix)
+}
+
+/// 校验字符串是否为 36 位小写规范 UUID（与 Python str(uuid.UUID) 对齐）。
+/// - Parameter value: 订阅 UID 字符串
+/// - Returns: 严格小写规范 UUID 返回 true，大写或非规范格式返回 false
+func isCanonicalLowercaseUUID(_ value: String) -> Bool {
+    guard value.utf8.count == 36, let parsed = UUID(uuidString: value) else {
+        return false
+    }
+
+    // Foundation 的 UUID.uuidString 输出大写，这里转小写比对以拒绝大写输入并保留小写值。
+    return parsed.uuidString.lowercased() == value
+}
+
+/// 解析自动配置中的内部代理名 `__auto__:<36位小写UUID>:<原节点名>`。
+/// - Parameter name: 内部代理名
+/// - Returns: 合法时返回小写订阅 UID 与原始节点名，否则返回 nil
+func parseAutoProxyName(_ name: String) -> (subscriptionUID: String, originalName: String)? {
+    guard cleanString(name, max: 512, empty: false), name.hasPrefix(autoProxyPrefix) else {
+        return nil
+    }
+
+    let rest = name.dropFirst(autoProxyPrefix.count)
+    guard let separator = rest.firstIndex(of: ":") else {
+        return nil
+    }
+
+    // 只按去前缀后的第一个冒号拆分，允许原节点名包含冒号、斜杠与 Unicode。
+    let uid = String(rest[..<separator])
+    let originalName = String(rest[rest.index(after: separator)...])
+    guard isCanonicalLowercaseUUID(uid), !originalName.isEmpty, !isReservedRelayName(originalName) else {
+        return nil
+    }
+
+    return (uid, originalName)
+}
+
+/// 将代理或组名按 UTF-8 字节编码为单个安全 URL 路径段。
+/// - Parameter name: 原始代理名或组名
+/// - Returns: 编码后的路径段，排除 `/`、`..`、`?`、`#` 等路由注入字符
+func encodedProxyPathSegment(_ name: String) -> String {
+    // 连点号也一并编码，防止 `..` 或路径分隔符改变控制接口路由。
+    return name.utf8.map { byte -> String in
+        if (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || [45, 95, 126].contains(byte) {
+            return String(UnicodeScalar(byte))
+        }
+
+        return String(format: "%%%02X", byte)
+    }.joined()
+}
+
+/// 校验手动节点测速请求，只接受已运行手动配置中的真实机场节点。
+/// - Parameters:
+///   - request: 客户端发送的 `node_delays` 请求字典
+///   - active: 服务当前正在运行的受限配置
+/// - Returns: 通过白名单检查的节点名列表；不合法时抛出 `NetworkFailure`
 func validatedNodeDelayNames(_ request: [String: Any], active: [String: Any]?) throws -> [String] {
     guard Set(request.keys) == Set(["op", "names"]), request["op"] as? String == "node_delays",
           let names = request["names"] as? [String], (1...nodeDelayMaxNames).contains(names.count),
           Set(names).count == names.count,
-          names.allSatisfy({ cleanString($0, max: 512, empty: false) }) else {
+          names.allSatisfy({ cleanString($0, max: 512, empty: false) && !isReservedRelayName($0) }) else {
         throw policyFailure("延迟测试需要 1 至 \(nodeDelayMaxNames) 个不同的有效节点。")
     }
+
     guard let proxies = active?["proxies"] as? [[String: Any]] else {
         throw policyFailure("请先连接，再测试节点延迟。")
     }
-    let excluded: Set<String> = ["静态IP出口", "静态IP机场中转", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"]
-    let groups = Set((active?["proxy-groups"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String })
+
+    // 自动模式运行中由服务按需探测，禁止手动 node_delays 探测自动配置中的内部代理。
+    let activeGroups = active?["proxy-groups"] as? [[String: Any]] ?? []
+    if activeGroups.count > 1 {
+        throw policyFailure("自动选择模式运行中不支持手动节点测速。")
+    }
+
+    let groups = Set(activeGroups.compactMap { $0["name"] as? String })
     let available = Set(proxies.compactMap { node -> String? in
         guard let name = node["name"] as? String, node["dialer-proxy"] == nil,
-              !excluded.contains(name), !groups.contains(name) else { return nil }
+              !isReservedRelayName(name), !groups.contains(name) else { return nil }
         return name
     })
+
     guard names.allSatisfy(available.contains) else {
         throw policyFailure("只能测试当前连接订阅中的机场节点。")
     }
+
     return names
 }
 
+/// 构造单节点延迟探测控制路径。
+/// - Parameter name: 代理名称
+/// - Returns: 指向固定 204 测速 URL 和 5 秒超时的控制接口路径
 func nodeDelayPath(_ name: String) -> String {
-    // 按 UTF-8 字节编码整个路径段；连点号也编码，防止 ..、斜杠或查询字符改变路由。
-    let encoded = name.utf8.map { byte -> String in
-        if (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || [45, 95, 126].contains(byte) {
-            return String(UnicodeScalar(byte))
-        }
-        return String(format: "%%%02X", byte)
-    }.joined()
-    return "/proxies/" + encoded + "/delay?url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204&timeout=\(nodeDelayTimeoutMilliseconds)"
+    return "/proxies/" + encodedProxyPathSegment(name)
+        + "/delay?url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204&timeout=\(nodeDelayTimeoutMilliseconds)"
 }
 
-// 丢弃内核错误正文，只返回稳定状态；服务端原始错误可能含节点地址。
+/// 丢弃内核错误正文，为手动测速返回稳定状态；服务端原始错误可能含节点地址。
+/// - Parameters:
+///   - name: 节点名
+///   - data: 控制器返回的响应体
+///   - httpStatus: HTTP 状态码
+///   - exitCode: curl 进程退出码
+/// - Returns: 手动测速接口响应字典
 func nodeDelayResult(name: String, data: Data, httpStatus: Int, exitCode: Int32) -> [String: Any] {
     if exitCode == 28 || httpStatus == 504 { return ["name": name, "status": "timeout"] }
     guard exitCode == 0, httpStatus == 200,
@@ -173,6 +314,33 @@ func nodeDelayResult(name: String, data: Data, httpStatus: Int, exitCode: Int32)
     }
     return ["name": name, "status": "ok", "delay_ms": delay]
 }
+
+/// 分类自动选点单节点探测结果，将 Mihomo 明确返回的 503/504 与本机控制异常区分开。
+/// - Parameters:
+///   - data: 控制器返回的响应体
+///   - httpStatus: HTTP 状态码
+///   - exitCode: curl 进程退出码
+/// - Returns: 自动选点探测结果（可用毫秒数、明确节点失败或未知状态）
+func classifyAutoDelayProbe(data: Data, httpStatus: Int, exitCode: Int32) -> AutoDelayProbeOutcome {
+    // 非零退出码代表本机 curl 超时、控制器不可达或请求被取消，不能当成节点明确失败。
+    guard exitCode == 0 else {
+        return .unknown
+    }
+
+    // 实测内置 Mihomo v1.19.33 在连接拒绝/EOF/DNS失败/握手超时返回 503，握手后 HTTP 超时返回 504。
+    if httpStatus == 503 || httpStatus == 504 {
+        return .failed
+    }
+
+    guard httpStatus == 200,
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let delay = integer(json["delay"], range: 1...nodeDelayTimeoutMilliseconds) else {
+        return .unknown
+    }
+
+    return .ok(delayMs: delay)
+}
+
 private func headers(_ value: Any, arrays: Bool) -> Bool {
     guard let values = value as? [String: Any], values.count <= 64 else { return false }
     let tokens = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~")
@@ -201,58 +369,288 @@ private func validateTransport(_ key: String, _ value: Any) throws {
     }
 }
 
-// 高权限服务仅接受结构化节点数据；全部路由、DNS、监听和文件位置在此重建。
-// 不能把客户端 YAML 的剩余字段透传给以 root 身份运行的内核。
-func restrictedConfiguration(_ input: [String: Any]) throws -> [String: Any] {
+/// 校验自动模式下的 proxy-groups 固定拓扑并提取服务侧选点计划。
+/// - Parameters:
+///   - groups: 输入的代理组数组（至少 2 组）
+///   - parsedAutoProxies: 已通过节点白名单校验的内部代理名到 `(uid, originalName)` 映射
+/// - Returns: 校验后的自动选点计划；拓扑或成员越界时抛出 `NetworkFailure`
+private func validateAutoRelayTopology(
+    groups: [[String: Any]],
+    parsedAutoProxies: [String: (subscriptionUID: String, originalName: String)]
+) throws -> AutoRelayPlan {
+    guard (2...(1 + autoMaxGroupsPerPool * 2)).contains(groups.count) else {
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    let requiredKeys: Set<String> = ["name", "type", "proxies"]
+    var parsedGroups: [(name: String, members: [String])] = []
+    for group in groups {
+        // 自动子组和外层组严格只允许 name/type/proxies，拒绝 url/interval/timeout/lazy 等周期探测参数。
+        guard Set(group.keys) == requiredKeys,
+              let name = group["name"] as? String, cleanString(name, max: 512, empty: false),
+              group["type"] as? String == "select",
+              let members = group["proxies"] as? [String], !members.isEmpty else {
+            throw policyFailure("配置不符合静态出口服务的范围。")
+        }
+
+        parsedGroups.append((name, members))
+    }
+
+    guard let outer = parsedGroups.last, outer.name == relayGroupName else {
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    let rawSubgroups = Array(parsedGroups.dropLast())
+    var primaryRaw: [(name: String, members: [String])] = []
+    var backupRaw: [(name: String, members: [String])] = []
+    var inBackupSection = false
+
+    for item in rawSubgroups {
+        if item.name.hasPrefix(autoPrimaryGroupPrefix) {
+            guard !inBackupSection else {
+                throw policyFailure("配置不符合静态出口服务的范围。")
+            }
+
+            primaryRaw.append(item)
+            continue
+        }
+
+        if item.name.hasPrefix(autoBackupGroupPrefix) {
+            inBackupSection = true
+            backupRaw.append(item)
+            continue
+        }
+
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    guard (1...autoMaxGroupsPerPool).contains(primaryRaw.count),
+          (0...autoMaxGroupsPerPool).contains(backupRaw.count) else {
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    // 校验外层成员必须严格为 ["REJECT"] + 依次排列的主/备子组名。
+    let expectedOuterMembers = ["REJECT"] + rawSubgroups.map { $0.name }
+    guard outer.members == expectedOuterMembers else {
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    var seenMembers = Set<String>()
+    var subgroups: [AutoRelaySubgroup] = []
+    var subgroupMembersByName: [String: [String]] = [:]
+    var primaryCandidates: [AutoRelayCandidate] = []
+    var backupCandidates: [AutoRelayCandidate] = []
+    var candidateByInternalName: [String: AutoRelayCandidate] = [:]
+    var primaryUID = ""
+
+    /// 按池校验连续子组命名、非末组满 90 约束与成员唯一性，并收集候选列表。
+    func collectPool(
+        _ rawGroups: [(name: String, members: [String])],
+        prefix: String,
+        isBackup: Bool
+    ) throws -> [AutoRelayCandidate] {
+        var collected: [AutoRelayCandidate] = []
+        for (index, item) in rawGroups.enumerated() {
+            let expectedName = prefix + String(index + 1)
+            let isLast = index == rawGroups.count - 1
+            // 非末组必须满 90 个，防止客户端构造碎片分组绕过容量结构约定。
+            let sizeValid = isLast ? (1...autoGroupLimit).contains(item.members.count) : item.members.count == autoGroupLimit
+            guard item.name == expectedName, sizeValid else {
+                throw policyFailure("配置不符合静态出口服务的范围。")
+            }
+
+            for member in item.members {
+                guard let parsed = parsedAutoProxies[member], seenMembers.insert(member).inserted else {
+                    throw policyFailure("配置不符合静态出口服务的范围。")
+                }
+
+                if isBackup {
+                    guard parsed.subscriptionUID != primaryUID else {
+                        throw policyFailure("备用机场分组不能包含当前主机场的节点。")
+                    }
+                } else {
+                    if primaryUID.isEmpty {
+                        primaryUID = parsed.subscriptionUID
+                    }
+                    guard parsed.subscriptionUID == primaryUID else {
+                        throw policyFailure("主机场分组只能包含同一订阅的节点。")
+                    }
+                }
+
+                let candidate = AutoRelayCandidate(
+                    internalName: member,
+                    originalName: parsed.originalName,
+                    subscriptionUID: parsed.subscriptionUID,
+                    groupName: item.name,
+                    isBackup: isBackup,
+                    order: collected.count
+                )
+                collected.append(candidate)
+                candidateByInternalName[member] = candidate
+            }
+
+            subgroups.append(AutoRelaySubgroup(name: item.name, isBackup: isBackup, members: item.members))
+            subgroupMembersByName[item.name] = item.members
+        }
+        return collected
+    }
+
+    primaryCandidates = try collectPool(primaryRaw, prefix: autoPrimaryGroupPrefix, isBackup: false)
+    guard (1...autoPoolLimit).contains(primaryCandidates.count), !primaryUID.isEmpty else {
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    backupCandidates = try collectPool(backupRaw, prefix: autoBackupGroupPrefix, isBackup: true)
+    guard backupCandidates.count <= autoPoolLimit, seenMembers.count == parsedAutoProxies.count else {
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    return AutoRelayPlan(
+        primarySubscriptionUID: primaryUID,
+        outerGroupName: relayGroupName,
+        outerMembers: expectedOuterMembers,
+        subgroups: subgroups,
+        primaryCandidates: primaryCandidates,
+        backupCandidates: backupCandidates,
+        candidateByInternalName: candidateByInternalName,
+        subgroupMembersByName: subgroupMembersByName
+    )
+}
+
+/// 校验并重建高权限服务可运行的受限内核配置，同时返回自动模式的只读拓扑计划。
+/// - Parameter input: 客户端传入的原始配置字典
+/// - Returns: 规范化后的内核配置字典，以及自动模式对应的 `AutoRelayPlan`（手动模式为 nil）
+func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: [String: Any], autoPlan: AutoRelayPlan?) {
     let allowed: Set<String> = ["mixed-port", "allow-lan", "bind-address", "external-controller", "secret", "mode", "ipv6", "log-level", "find-process-mode", "geodata-mode", "geo-auto-update", "tcp-concurrent", "unified-delay", "profile", "tun", "dns", "proxies", "proxy-groups", "rules"]
     let safeToken = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
     guard Set(input.keys).isSubset(of: allowed), let token = input["secret"] as? String,
           (32...128).contains(token.utf8.count), token.unicodeScalars.allSatisfy(safeToken.contains),
           let proxies = input["proxies"] as? [[String: Any]], (1...3000).contains(proxies.count),
           let rules = input["rules"] as? [String], rules.count <= staticExitRules.count + whitelistLimit,
-          let groups = input["proxy-groups"] as? [[String: Any]], groups.count == 1,
-          Set(groups[0].keys) == Set(["name", "type", "proxies"]),
-          groups[0]["name"] as? String == "静态IP机场中转", groups[0]["type"] as? String == "select",
-          let choices = groups[0]["proxies"] as? [String], choices.count == 1 else {
+          let groups = input["proxy-groups"] as? [[String: Any]], !groups.isEmpty else {
         throw policyFailure("配置不符合静态出口服务的范围。")
     }
+
+    let isAutoMode = groups.count > 1
+    var manualChoice = ""
+    if !isAutoMode {
+        guard Set(groups[0].keys) == Set(["name", "type", "proxies"]),
+              groups[0]["name"] as? String == relayGroupName,
+              groups[0]["type"] as? String == "select",
+              let choices = groups[0]["proxies"] as? [String], choices.count == 1 else {
+            throw policyFailure("配置不符合静态出口服务的范围。")
+        }
+
+        manualChoice = choices[0]
+    }
+
     let (baseRules, whitelist, whitelistDomains) = try splitWhitelist(rules)
     let types: Set<String> = ["ss", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "anytls", "socks5", "http"]
     let strings: Set<String> = ["name", "type", "server", "password", "username", "uuid", "cipher", "sni", "servername", "client-fingerprint", "fingerprint", "network", "flow", "encryption", "packet-encoding", "dialer-proxy", "obfs", "obfs-password", "auth", "auth-str", "ports", "mport", "congestion-controller", "udp-relay-mode"]
     let bools: Set<String> = ["udp", "tls", "skip-cert-verify", "disable-sni", "reduce-rtt"]
     let numbers: Set<String> = ["alterId", "heartbeat-interval", "hop-interval", "idle-session-check-interval", "idle-session-timeout", "min-idle-session"]
     let transports: Set<String> = ["ws-opts", "grpc-opts", "h2-opts", "http-opts", "reality-opts", "ech-opts"]
-    let keys = strings.union(bools).union(numbers).union(transports).union(["port", "alpn", "up", "down"])
+    let keys = strings.union(bools).union(numbers).union(transports).union(["port", "alpn", "up", "down", "ip-version"])
+
     var names = Set<String>()
+    var parsedAutoProxies: [String: (subscriptionUID: String, originalName: String)] = [:]
     var normalized: [[String: Any]] = []
+
     for node in proxies {
         guard Set(node.keys).isSubset(of: keys), let name = node["name"] as? String,
               cleanString(name, max: 512, empty: false), names.insert(name).inserted,
-              !["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "静态IP机场中转"].contains(name),
               let type = node["type"] as? String, types.contains(type),
               let server = node["server"] as? String, cleanString(server, max: 253, empty: false),
               !server.contains(where: { $0.isWhitespace || "/@\\".contains($0) }),
               let port = integer(node["port"], range: 1...65535) else {
             throw policyFailure("订阅节点包含不支持的字段或无效地址。")
         }
+
         for (key, value) in node {
-            if strings.contains(key) { guard cleanString(value) else { throw policyFailure() } }
-            else if bools.contains(key) { guard boolean(value) else { throw policyFailure() } }
-            else if numbers.contains(key) { guard integer(value, range: 0...Int(Int32.max)) != nil else { throw policyFailure() } }
-            else if transports.contains(key) { try validateTransport(key, value) }
-            else if key == "alpn" { guard stringList(value, itemMax: 256) else { throw policyFailure() } }
-            else if key == "up" || key == "down" { guard cleanString(value, max: 32) || integer(value, range: 0...Int(Int32.max)) != nil else { throw policyFailure() } }
+            if key == "ip-version" {
+                guard let ipVersion = value as? String, allowedIPVersions.contains(ipVersion) else { throw policyFailure() }
+                continue
+            }
+
+            if strings.contains(key) {
+                guard cleanString(value) else { throw policyFailure() }
+                continue
+            }
+
+            if bools.contains(key) {
+                guard boolean(value) else { throw policyFailure() }
+                continue
+            }
+
+            if numbers.contains(key) {
+                guard integer(value, range: 0...Int(Int32.max)) != nil else { throw policyFailure() }
+                continue
+            }
+
+            if transports.contains(key) {
+                try validateTransport(key, value)
+                continue
+            }
+
+            if key == "alpn" {
+                guard stringList(value, itemMax: 256) else { throw policyFailure() }
+                continue
+            }
+
+            if key == "up" || key == "down" {
+                guard cleanString(value, max: 32) || integer(value, range: 0...Int(Int32.max)) != nil else { throw policyFailure() }
+            }
         }
-        var clean = node; clean["port"] = port
-        if name == "静态IP出口" {
-            guard ["socks5", "http"].contains(type), node["dialer-proxy"] as? String == "静态IP机场中转" else { throw policyFailure("静态出口必须通过选定机场中转。") }
+
+        var clean = node
+        clean["port"] = port
+
+        if name == staticExitName {
+            guard ["socks5", "http"].contains(type), node["dialer-proxy"] as? String == relayGroupName else {
+                throw policyFailure("静态出口必须通过选定机场中转。")
+            }
+
             clean["udp"] = false
-        } else if node["dialer-proxy"] != nil { throw policyFailure("中转节点不能再指定外部代理链。") }
+            normalized.append(clean)
+            continue
+        }
+
+        if node["dialer-proxy"] != nil {
+            throw policyFailure("中转节点不能再指定外部代理链。")
+        }
+
+        // 手动模式拒绝内部前缀与保留名；自动模式仅接受合法内部代理名。
+        if isAutoMode {
+            guard let parsed = parseAutoProxyName(name) else {
+                throw policyFailure("自动模式中转节点名称不符合内部格式。")
+            }
+
+            parsedAutoProxies[name] = parsed
+            normalized.append(clean)
+            continue
+        }
+
+        guard !isReservedRelayName(name) else {
+            throw policyFailure("订阅节点包含不支持的字段或无效地址。")
+        }
+
         normalized.append(clean)
     }
+
     let relayOnly = baseRules == relayOnlyRules
-    guard names.contains("静态IP出口") != relayOnly else { throw policyFailure("配置不符合静态出口服务的范围。") }
-    guard choices[0] != "静态IP出口", names.contains(choices[0]) else { throw policyFailure("中转节点不存在。") }
+    guard names.contains(staticExitName) != relayOnly else {
+        throw policyFailure("配置不符合静态出口服务的范围。")
+    }
+
+    var autoPlan: AutoRelayPlan?
+    if isAutoMode {
+        autoPlan = try validateAutoRelayTopology(groups: groups, parsedAutoProxies: parsedAutoProxies)
+    } else {
+        guard manualChoice != staticExitName, !isReservedRelayName(manualChoice), names.contains(manualChoice) else {
+            throw policyFailure("中转节点不存在。")
+        }
+    }
+
     let globalStatic = baseRules == globalStaticRules
     var dns: [String: Any] = [
         "enable": true, "listen": "127.0.0.1:17895", "ipv6": false,
@@ -269,7 +667,7 @@ func restrictedConfiguration(_ input: [String: Any]) throws -> [String: Any] {
     dns["nameserver-policy"] = policy.isEmpty ? nil : policy
     // 白名单含应用时才按连接查找进程。
     let findProcess = whitelist.contains { whitelistAppPath($0) != nil } ? "strict" : "off"
-    return [
+    let finalConfig: [String: Any] = [
         "external-controller-unix": networkServiceRoot + "/runtime/controller.sock", "secret": token,
         "mixed-port": 17896, "allow-lan": false, "bind-address": "127.0.0.1", "mode": "rule",
         "ipv6": false, "find-process-mode": findProcess, "geo-auto-update": false, "geodata-mode": false, "tcp-concurrent": true, "unified-delay": true,
@@ -277,6 +675,20 @@ func restrictedConfiguration(_ input: [String: Any]) throws -> [String: Any] {
         "tun": ["enable": true, "device": "utun78", "stack": "mixed", "auto-route": true,
                 // macOS 默认不注册系统 DNS；显式使用临时 resolver，避免浏览器继续查询局域网 DNS。
                 "auto-detect-interface": true, "strict-route": true, "dns-hijack": ["any:53", "tcp://any:53"], "dns-mode": "native"] as [String: Any],
-        "dns": dns, "proxies": normalized, "proxy-groups": groups, "rules": { var output = relayOnly ? relayOnlyRules : (globalStatic ? globalStaticRules : staticExitRules); output.insert(contentsOf: whitelist, at: whitelistIndex); return output }()
+        "dns": dns, "proxies": normalized, "proxy-groups": groups,
+        "rules": {
+            var output = relayOnly ? relayOnlyRules : (globalStatic ? globalStaticRules : staticExitRules)
+            output.insert(contentsOf: whitelist, at: whitelistIndex)
+            return output
+        }()
     ]
+
+    return (finalConfig, autoPlan)
+}
+
+/// 高权限服务仅接受结构化节点数据；全部路由、DNS、监听和文件位置在此重建。
+/// - Parameter input: 客户端传入的原始配置字典
+/// - Returns: 规范化后的受限内核配置字典
+func restrictedConfiguration(_ input: [String: Any]) throws -> [String: Any] {
+    return try restrictedConfigurationWithPlan(input).config
 }
