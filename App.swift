@@ -281,7 +281,7 @@ enum UpdatePrompt: Identifiable {
 }
 
 enum UpdateSource {
-    static let releasesPage = URL(string: "https://github.com/zhilideng/static-exit-manager/releases")!
+    static let releasesPage = URL(string: "https://github.com/Lucianing/static-exit-manager/releases")!
     static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }

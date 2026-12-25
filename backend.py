@@ -3851,7 +3851,7 @@ def restore():
 
 
 # 检查更新：读取 GitHub 最新 Release，下载 dmg 并按 Release 公布的 SHA-256 校验；替换应用由界面完成。
-UPDATE_REPO = 'zhilideng/static-exit-manager'
+UPDATE_REPO = 'Lucianing/static-exit-manager'
 UPDATE_API = f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest'
 UPDATE_PAGE = f'https://github.com/{UPDATE_REPO}/releases'
 UPDATE_HOSTS = ('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
