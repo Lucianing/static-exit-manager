@@ -341,15 +341,6 @@ struct ExitLocation: Decodable {
     var isRelayOnlyActive: Bool { configuredServer.isEmpty }
     var manualLatencyAllowed: Bool { isRunningAutoRelay ? false : (!running ? !isDraftAutoRelay : true) }
 
-    /// 订阅无可用节点时保持选项列表为空，不前置加入「自动选择」。
-    var selectorOptionNames: [String] {
-        nodes.isEmpty ? [] : [Self.autoRelayValue] + nodes
-    }
-
-    var selectorOptionTitles: [String] {
-        nodes.isEmpty ? [] : [Self.autoRelayDisplayTitle] + nodes.map { "\($0)  ·  \(nodeDelayLabel($0))" }
-    }
-
     /// 覆盖目标订阅、选择值、静态出口及主/备订阅缓存版本变化，自动模式下其他订阅更新也会刷新预热。
     var prewarmKey: String {
         let versions = subscriptions.map { "\($0.uid):\($0.updated_at ?? "")" }.joined(separator: ",")
@@ -1368,55 +1359,238 @@ struct SubscriptionRow: View {
     }
 }
 
-struct NodeSelectorControl: NSViewRepresentable {
-    var names: [String]
-    var titles: [String]
-    @Binding var selection: String
-    var enabled: Bool
-    /// 仅在用户从菜单中选择时调用；刷新列表等程序性更新不会触发。
-    var onChoose: (String) -> Void = { _ in }
+/// 中转节点选择弹出面板：顶部固定「自动选择（最快节点）」高亮卡片，下方滚动展示手动节点与延迟。
+struct RelayPickerPopover: View {
+    let nodes: [String]
+    let nodeDelays: [String: NodeDelay]
+    let testingNodeNames: Set<String>
+    let selection: String
+    let panelWidth: CGFloat
+    let onSelect: (String) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection, onChoose: onChoose) }
+    @State private var highlightedItem: String?
+    @FocusState private var pickerFocused: Bool
 
-    func makeNSView(context: Context) -> NSPopUpButton {
-        let control = NSPopUpButton(frame: .zero, pullsDown: false)
-        control.isBordered = false
-        control.isTransparent = true
-        (control.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
-        control.focusRingType = .exterior
-        control.autoenablesItems = false
-        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        control.target = context.coordinator
-        control.action = #selector(Coordinator.choose(_:))
-        return control
+    private var allOptions: [String] { [Model.autoRelayValue] + nodes }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 0) {
+                autoOptionCard
+                    .padding(.horizontal, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, 8)
+
+                Rectangle()
+                    .fill(Palette.divider)
+                    .frame(height: 1)
+
+                HStack {
+                    Text("手动指定节点")
+                    Spacer()
+                    Text("共 \(nodes.count) 个")
+                        .monospacedDigit()
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Palette.text3)
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 5)
+
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(nodes, id: \.self) { name in
+                            manualNodeRow(name)
+                                .id(name)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                }
+                .frame(height: min(CGFloat(nodes.count) * 36 + 8, 320))
+            }
+            .frame(width: min(max(panelWidth, 380), 520))
+            .focusable()
+            .focused($pickerFocused)
+            .focusEffectDisabled()
+            .onKeyPress(.upArrow) {
+                moveHighlight(by: -1, proxy: proxy)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                moveHighlight(by: 1, proxy: proxy)
+                return .handled
+            }
+            .onKeyPress(.return) {
+                guard let target = highlightedItem, allOptions.contains(target) else { return .ignored }
+                onSelect(target)
+                return .handled
+            }
+            .task {
+                highlightedItem = allOptions.contains(selection) ? selection : Model.autoRelayValue
+                pickerFocused = true
+                // 等 popover 与 LazyVStack 完成首帧布局后再滚到当前手动节点，避免同步 onAppear 失效。
+                await Task.yield()
+                guard selection != Model.autoRelayValue, nodes.contains(selection) else { return }
+                proxy.scrollTo(selection, anchor: .center)
+            }
+            .onDisappear {
+                highlightedItem = nil
+            }
+        }
     }
 
-    func updateNSView(_ control: NSPopUpButton, context: Context) {
-        context.coordinator.selection = $selection
-        context.coordinator.onChoose = onChoose
-        if control.itemTitles != titles {
-            control.removeAllItems()
-            control.addItems(withTitles: titles)
+    /// 响应上下方向键在自动选项与手动节点间移动焦点并滚动可见。
+    /// - Parameters:
+    ///   - delta: 移动偏移（-1 向上，1 向下）。
+    ///   - proxy: 手动列表滚动代理。
+    private func moveHighlight(by delta: Int, proxy: ScrollViewProxy) {
+        let options = allOptions
+        let current = highlightedItem.flatMap { options.firstIndex(of: $0) } ?? (delta > 0 ? -1 : options.count)
+        let nextIndex = min(max(current + delta, 0), options.count - 1)
+        let next = options[nextIndex]
+        highlightedItem = next
+
+        if next != Model.autoRelayValue {
+            proxy.scrollTo(next)
         }
-        for (index, name) in names.enumerated() { control.item(at: index)?.representedObject = name }
-        if let index = names.firstIndex(of: selection) { control.selectItem(at: index) }
-        else { control.select(nil) }
-        control.isEnabled = enabled
-        control.toolTip = selection.isEmpty ? "先选择机场订阅，再选择中转节点" : selection
-        control.setAccessibilityLabel("选择中转节点")
-        control.setAccessibilityValue(control.titleOfSelectedItem ?? "尚未选择")
     }
 
-    final class Coordinator: NSObject {
-        var selection: Binding<String>
-        var onChoose: (String) -> Void
-        init(selection: Binding<String>, onChoose: @escaping (String) -> Void) { self.selection = selection; self.onChoose = onChoose }
-        @objc func choose(_ sender: NSPopUpButton) {
-            guard let value = sender.selectedItem?.representedObject as? String else { return }
-            selection.wrappedValue = value
-            onChoose(value)
+    /// 顶部置顶的自动选择推荐卡片，点击选择自动模式。
+    private var autoOptionCard: some View {
+        let isSelected = selection == Model.autoRelayValue
+        let isActive = highlightedItem == Model.autoRelayValue
+        let cardFill = (isSelected || isActive) ? Palette.accentSoft : Palette.selected
+        let borderColor = isSelected ? Palette.accent : (isActive ? Palette.accent.opacity(0.65) : Palette.accentBorder)
+
+        return Button {
+            onSelect(Model.autoRelayValue)
+        } label: {
+            HStack(spacing: 11) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Palette.accent, in: RoundedRectangle(cornerRadius: 9))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(Model.autoRelayDisplayTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(1)
+                        Text("推荐")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Palette.accent, in: Capsule())
+                            .fixedSize()
+                    }
+                    Text("主机场优先 · 延迟异常自动切换")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.text2)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if isSelected {
+                    selectedCheckmark
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(cardFill, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(borderColor, lineWidth: isSelected ? 1.5 : 1))
+            .contentShape(RoundedRectangle(cornerRadius: 10))
         }
+        .buttonStyle(PressableStyle())
+        .onHover { inside in
+            if inside {
+                highlightedItem = Model.autoRelayValue
+            }
+        }
+        .accessibilityLabel("\(Model.autoRelayDisplayTitle)，推荐，主机场优先，延迟异常自动切换")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// 渲染单个手动节点选项行，延迟胶囊右对齐并按测速状态着色。
+    /// - Parameter name: 节点名称。
+    /// - Returns: 可点击的手动节点行视图。
+    private func manualNodeRow(_ name: String) -> some View {
+        let isSelected = selection == name
+        let isActive = highlightedItem == name
+        let badge = delayBadge(for: name)
+        let rowFill: Color = isSelected ? Palette.selected : (isActive ? Color.primary.opacity(0.05) : Color.clear)
+
+        return Button {
+            onSelect(name)
+        } label: {
+            HStack(spacing: 8) {
+                Text(name)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                Text(badge.label)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(badge.foreground)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(badge.background, in: Capsule())
+                    .fixedSize()
+
+                // 隐藏态仍占 18×18 宽度，让每行右侧延迟胶囊对齐在同一纵列。
+                selectedCheckmark
+                    .opacity(isSelected ? 1 : 0)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .background(rowFill, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(PressableStyle())
+        .help(name)
+        .onHover { inside in
+            if inside {
+                highlightedItem = name
+            }
+        }
+        .accessibilityLabel("\(name)，延迟 \(badge.label)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// 与左侧订阅列表保持一致的圆形勾选标记。
+    private var selectedCheckmark: some View {
+        Image(systemName: "checkmark")
+            .font(.system(size: 8, weight: .heavy))
+            .foregroundStyle(.white)
+            .frame(width: 18, height: 18)
+            .background(Palette.accent, in: Circle())
+            .accessibilityHidden(true)
+    }
+
+    /// 根据测速状态返回延迟标签文本及前景色、背景色。
+    /// - Parameter name: 节点名称。
+    /// - Returns: 延迟文案与配色元组。
+    private func delayBadge(for name: String) -> (label: String, foreground: Color, background: Color) {
+        if testingNodeNames.contains(name) {
+            return ("测速中…", Palette.text3, Palette.chip)
+        }
+
+        guard let delay = nodeDelays[name] else {
+            return ("未测", Palette.text3, Palette.chip)
+        }
+
+        if delay.status == "ok" {
+            return (delay.label, Palette.success, Palette.successSoft)
+        }
+
+        return (delay.label, Palette.warning, Palette.warningSoft)
     }
 }
 
@@ -1441,6 +1615,8 @@ struct ContentView: View {
     @State private var migrating = false
     @State private var targetSubscription: Subscription?
     @State private var nodeSelectorHovered = false
+    @State private var nodePickerOpen = false
+    @State private var nodeSelectorWidth: CGFloat = 420
     @State private var languageTarget: Bool?
     @State private var editingWhitelist = false
     /// 关闭「使用静态 IP」前的选择，重新开启时优先恢复。
@@ -1933,33 +2109,47 @@ struct ContentView: View {
     private var nodeSelector: some View {
         let isAutoSelected = model.isDraftAutoRelay
         let delay = model.nodeDelays[model.relay]
+        // 订阅无节点、服务状态未确认或待恢复时不开放选择器，防止界面与服务状态脱节。
+        let canOpenPicker = !model.busy && !model.nodes.isEmpty && model.stateKnown && !model.recoveryNeeded
         let testable = model.manualLatencyAllowed && !model.busy && !model.subscriptionUID.isEmpty && !model.nodes.isEmpty && model.stateKnown && !model.recoveryNeeded
         let source = model.resolvedActiveSubscription
+        let primaryTitle = nodeSelectorPrimaryTitle(sourceName: source.name)
+        let selectorBorder = (nodeSelectorHovered || nodePickerOpen) && canOpenPicker
+            ? Palette.accent.opacity(0.6)
+            : (isAutoSelected ? Palette.accentBorder : Palette.border)
+
         return HStack(spacing: 10) {
-            ZStack {
+            Button {
+                nodePickerOpen.toggle()
+            } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: isAutoSelected ? "bolt.horizontal.circle" : "server.rack")
-                        .font(.system(size: 15)).foregroundStyle(Palette.accent)
-                        .frame(width: 34, height: 34).background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+                    Image(systemName: isAutoSelected ? "bolt.fill" : "server.rack")
+                        .font(.system(size: isAutoSelected ? 14 : 15, weight: isAutoSelected ? .semibold : .regular))
+                        .foregroundStyle(isAutoSelected ? Color.white : Palette.accent)
+                        .frame(width: 34, height: 34)
+                        .background(isAutoSelected ? Palette.accent : Palette.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(isAutoSelected ? "中转节点 · 自动选择（主机场优先）" : "中转节点 · 点击切换")
                                 .font(.system(size: 11)).foregroundStyle(Palette.text3)
-                            if model.isRunningAutoRelay && model.autoRelayHealthy && model.activeFallback {
+                            if isAutoSelected && model.isRunningAutoRelay && model.autoRelayHealthy && model.activeFallback {
                                 Text("备用").font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.warning)
                                     .padding(.horizontal, 5).padding(.vertical, 1)
                                     .background(Palette.warningSoft, in: RoundedRectangle(cornerRadius: 5)).fixedSize()
                             }
-                            if model.isRunningAutoRelay && model.autoRelayHealthy && source.removed {
+                            if isAutoSelected && model.isRunningAutoRelay && model.autoRelayHealthy && source.removed {
                                 Text("已从订阅列表移除").font(.system(size: 10, weight: .medium)).foregroundStyle(Palette.text2)
                                     .padding(.horizontal, 5).padding(.vertical, 1)
                                     .background(Palette.chip, in: RoundedRectangle(cornerRadius: 5)).fixedSize()
                             }
                         }
-                        Text(nodeSelectorPrimaryTitle(sourceName: source.name))
-                            .font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                        Text(primaryTitle)
+                            .font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.middle)
                     }
+
                     Spacer(minLength: 8)
+
                     if isAutoSelected {
                         autoRelayStatusPill
                     } else if !model.relay.isEmpty {
@@ -1969,20 +2159,48 @@ struct ContentView: View {
                             .padding(.horizontal, 9).padding(.vertical, 4)
                             .background(delay?.status == "ok" ? Palette.successSoft : Palette.chip, in: Capsule()).fixedSize()
                     }
+
                     Image(systemName: "chevron.up.chevron.down").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.text3)
-                }.padding(.horizontal, 10).frame(height: 54)
-                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(nodeSelectorHovered && !model.busy ? Palette.accent.opacity(0.6) : Palette.border))
-                    .accessibilityHidden(true)
-                NodeSelectorControl(names: model.selectorOptionNames,
-                                    titles: model.selectorOptionTitles,
-                                    selection: $model.relay,
-                                    enabled: !model.busy && !model.selectorOptionNames.isEmpty,
-                                    onChoose: { model.chooseRelay($0) })
-            }.frame(height: 54)
-                .onHover { nodeSelectorHovered = $0 }
-                .opacity(model.busy || model.selectorOptionNames.isEmpty ? 0.5 : 1)
-                .help(model.relay.isEmpty ? "先选择机场订阅，再选择中转节点" : (isAutoSelected ? model.nodeDelayHelp(Model.autoRelayValue) : model.relay + "\n" + model.nodeDelayHelp(model.relay)))
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 54)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selectorBorder))
+                .contentShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(PressableStyle())
+            .disabled(!canOpenPicker)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { nodeSelectorWidth = proxy.size.width }
+                        .onChange(of: proxy.size.width) { _, width in nodeSelectorWidth = width }
+                }
+            }
+            .popover(isPresented: $nodePickerOpen, arrowEdge: .bottom) {
+                RelayPickerPopover(nodes: model.nodes,
+                                   nodeDelays: model.nodeDelays,
+                                   testingNodeNames: model.testingNodeNames,
+                                   selection: model.relay,
+                                   panelWidth: nodeSelectorWidth,
+                                   onSelect: selectRelayFromPopover)
+            }
+            .onChange(of: canOpenPicker) { _, allowed in
+                if !allowed {
+                    nodePickerOpen = false
+                    nodeSelectorHovered = false
+                }
+            }
+            .onChange(of: nodePickerOpen) { _, open in
+                if !open {
+                    nodeSelectorHovered = false
+                }
+            }
+            .onHover { nodeSelectorHovered = $0 }
+            .accessibilityLabel("选择中转节点")
+            .accessibilityValue(primaryTitle)
+            .help(model.relay.isEmpty ? "先选择机场订阅，再选择中转节点" : (isAutoSelected ? model.nodeDelayHelp(Model.autoRelayValue) : model.relay + "\n" + model.nodeDelayHelp(model.relay)))
+
             if !model.latencyProgress.isEmpty {
                 ProgressView().controlSize(.small)
                 Text(model.latencyProgress).font(.system(size: 12).monospacedDigit()).foregroundStyle(Palette.text2).fixedSize()
@@ -1995,6 +2213,22 @@ struct ContentView: View {
                     .help(model.manualLatencyAllowed ? "测速全部节点；应用打开期间每 10 分钟也会自动测速。" : "自动选择模式下由服务按需探测，手动测速已暂停。")
             }
         }
+    }
+
+    /// 处理弹出面板中的节点点选：关闭面板并按需更新当前中转节点选择。
+    /// - Parameter target: 目标节点名或 `Model.autoRelayValue`。
+    private func selectRelayFromPopover(_ target: String) {
+        nodePickerOpen = false
+        nodeSelectorHovered = false
+
+        // 重复点击当前项仅关闭面板，不重复触发状态写入或后端切换。
+        guard target != model.relay || (model.running && target != model.activeRelay) else { return }
+
+        // 离线直接更新草稿；连接中等待后端切换落盘，避免在途期间展示未生效节点。
+        if !model.running {
+            model.relay = target
+        }
+        model.chooseRelay(target)
     }
 
     private func nodeSelectorPrimaryTitle(sourceName: String) -> String {
