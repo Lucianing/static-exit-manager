@@ -145,7 +145,7 @@ class ExitLocationTests(unittest.TestCase):
                                 'https://ipwho.is/9.9.9.9?lang=zh-CN&fields=success,ip,country,country_code,region,city,latitude,longitude'])
         for call in run.call_args_list:
             command = call.args[0]
-            self.assertEqual(call.kwargs['timeout'], 6)
+            self.assertEqual(call.kwargs['timeout'], b.EXIT_LOCATION_TIMEOUT_SECONDS)
             self.assertEqual(command[command.index('--max-filesize') + 1], '16384')
             self.assertEqual(command[command.index('--proxy') + 1], '')
             self.assertIn('-q', command)

@@ -3,6 +3,9 @@ dist/
 *.dSYM/
 .DS_Store
 .ruff_cache/
+.codegraph/
+.workbuddy
+docs/superpowers/
 performance-results/
 vendor/mihomo
 NOTES.local.md

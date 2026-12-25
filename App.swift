@@ -1,6 +1,10 @@
 import SwiftUI
 import Security
 import UniformTypeIdentifiers
+import Darwin
+
+// 忽略管道断裂信号，避免取消在途 Python 子进程时写 stdin 触发 SIGPIPE 直接终止应用。
+signal(SIGPIPE, SIG_IGN)
 
 private func writeJSON(_ value: [String: Any]) {
     if let data = try? JSONSerialization.data(withJSONObject: value) {
@@ -140,34 +144,109 @@ struct SubscriptionUsage: Decodable {
     }
 }
 
-private func backendReply(_ request: [String: Any]) async -> [String: Any] {
+/// 线程安全保存待终止的单个后台子进程引用，供 `withTaskCancellationHandler` 即时发出 `SIGTERM`。
+private final class CancellableProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var process: Process?
+
+    /// 在持锁状态下核对取消标记并启动子进程，避免启动前取消窗口导致漏发 `SIGTERM`。
+    /// - Parameter process: 待启动的子进程实例。
+    /// - Returns: 未被取消且已启动时为 true；启动前已被取消返回 false。
+    func start(_ process: Process) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled {
+            return false
+        }
+
+        try process.run()
+        self.process = process
+        return true
+    }
+
+    /// 清除已完成子进程引用。
+    func clear() {
+        lock.lock()
+        process = nil
+        lock.unlock()
+    }
+
+    /// 标记取消并在子进程仍在运行时发送 `SIGTERM`。
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let running = process
+        lock.unlock()
+
+        if let running, running.isRunning {
+            running.terminate()
+        }
+    }
+}
+
+/// 启动应用内置 Python 执行后端操作并返回 JSON 结果。
+/// - Parameters:
+///   - request: 传给 `backend.py` 的请求字典。
+///   - terminateOnCancel: 任务取消时是否向该纯 Python 子进程发送 `SIGTERM`（仅用于不派生子内核的操作）。
+/// - Returns: 后端返回的 JSON 字典，失败时包含 `ok: false` 与 `error`。
+private func backendReply(_ request: [String: Any], terminateOnCancel: Bool = false) async -> [String: Any] {
     guard let data = try? JSONSerialization.data(withJSONObject: request),
           let executable = Bundle.main.executableURL?.path,
           let resources = Bundle.main.resourceURL else {
         return ["ok": false, "error": "无法读取应用后台，请重新安装完整应用。"]
     }
+
     let backend = resources.appendingPathComponent("backend.py").path
     // 使用应用内置的独立 Python；-I 隔离本机环境变量和用户包，-B 不在应用包内写缓存以免破坏签名。
     let python = resources.appendingPathComponent("python/bin/python3")
-    let response = await Task.detached { () -> Data in
-        let task = Process()
-        task.executableURL = python
-        task.arguments = ["-I", "-B", backend, executable]
-        let input = Pipe(), output = Pipe()
-        task.standardInput = input
-        task.standardOutput = output
-        task.standardError = FileHandle.nullDevice
-        do {
-            try task.run()
-            input.fileHandleForWriting.write(data)
-            try? input.fileHandleForWriting.close()
-            let value = output.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            return value
-        } catch {
-            return Data("{\"ok\":false,\"error\":\"无法启动应用内置的 Python，请重新安装完整应用。\"}".utf8)
-        }
-    }.value
+    let processBox = terminateOnCancel ? CancellableProcessBox() : nil
+
+    let response = await withTaskCancellationHandler {
+        await Task.detached { () -> Data in
+            let task = Process()
+            task.executableURL = python
+            task.arguments = ["-I", "-B", backend, executable]
+            let input = Pipe(), output = Pipe()
+            task.standardInput = input
+            task.standardOutput = output
+            task.standardError = FileHandle.nullDevice
+
+            defer { processBox?.clear() }
+
+            var started = false
+            do {
+                _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                if let processBox {
+                    guard try processBox.start(task) else {
+                        return Data("{\"ok\":false,\"error\":\"操作已取消。\"}".utf8)
+                    }
+                } else {
+                    try task.run()
+                }
+                started = true
+
+                // 使用抛错写入 API，避免子进程被 SIGTERM 提前关闭读端时触发不可捕获的 ObjC 异常。
+                try input.fileHandleForWriting.write(contentsOf: data)
+                try? input.fileHandleForWriting.close()
+                let value = output.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                return value
+            } catch {
+                try? input.fileHandleForWriting.close()
+                if started {
+                    if task.isRunning {
+                        task.terminate()
+                    }
+                    task.waitUntilExit()
+                }
+                return Data("{\"ok\":false,\"error\":\"无法启动应用内置的 Python，请重新安装完整应用。\"}".utf8)
+            }
+        }.value
+    } onCancel: {
+        processBox?.cancel()
+    }
+
     return (try? JSONSerialization.jsonObject(with: response)) as? [String: Any]
         ?? ["ok": false, "error": "后台响应异常，请刷新后重试。"]
 }
@@ -257,6 +336,13 @@ struct ExitLocation: Decodable {
     }
 }
 
+/// 记录某次出口 IP 实测对应的服务配置代次、物理网络代次及仅中转选点版本。
+struct VerifiedExitKey: Equatable {
+    let configGen: String
+    let netGen: Int
+    let selectionVersion: Int?
+}
+
 @MainActor final class Model: ObservableObject {
     static let autoRelayValue = "自动选择"
     static let autoRelayDisplayTitle = "自动选择（最快节点）"
@@ -288,6 +374,13 @@ struct ExitLocation: Decodable {
     @Published var activeAutoSubscriptions: [String: String] = [:]
     @Published var autoGeneration = ""
     private var networkGeneration = 0
+    var configGeneration = ""
+    @Published var linkState = "inactive"
+    @Published var tunHealthy = false
+    @Published var supportsNetworkRecovery = false
+    @Published var silentVerifying = false
+    @Published var silentVerifyScheduled = false
+    @Published var silentVerifyExhausted = false
     @Published var selectionVersion = 0
     @Published var relayChangedNotice = ""
     @Published var autoUnavailableBanner = ""
@@ -297,6 +390,17 @@ struct ExitLocation: Decodable {
     private var operationVersion = 0
     private var autoStatusPollTask: Task<Void, Never>?
     private var autoStatusPollInFlightOpVersion: Int?
+    private var pendingLinkStatusSync = false
+    private var verifiedKey: VerifiedExitKey?
+    private var inFlightVerifyKey: VerifiedExitKey?
+    private var lastKnownExitLocation: ExitLocation?
+    private var silentVerifyTask: Task<Void, Never>?
+    private var silentVerifyRetryTask: Task<Void, Never>?
+    private var silentVerifyFailCount = 0
+    private var silentVerifyLockWaitCount = 0
+    private var verifyEpoch = 0
+    private var darwinDebounceTask: Task<Void, Never>?
+    private var darwinObserverRegistered = false
     private var unavailableNoticeKey = ""
     @Published var configuredServer = ""
     @Published var updatePrompt: UpdatePrompt?
@@ -310,10 +414,13 @@ struct ExitLocation: Decodable {
     private var locationRequestID = UUID()
     private var deferredCheckTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
+    private var autoUpdateCheckTask: Task<Void, Never>?
     @Published var checking = false
     @Published var busy = false
     @Published var activity = ""
     @Published var message = ""
+    // 标记当前 message 是否来自链路恢复或 serviceError，供静默核验成功时仅清理过期链路报错。
+    private var messageIsLinkError = false
     @Published var error = false
     @Published var tun = false
     @Published var running = false
@@ -330,16 +437,31 @@ struct ExitLocation: Decodable {
     /// 网络服务当前套用的出口时区；空表示系统时区未被修改。
     @Published var appliedTimezone = ""
     @Published var serviceStatus = serviceRegistrationStatus()
+    @Published var hasOldService = hasInstalledServiceArtifacts()
     @Published var hasBackup = false
 
     var selectedProfile: ExitProfile? { profiles.first { $0.id == selected } }
     var selectedSubscription: Subscription? { subscriptions.first { $0.uid == subscriptionUID } }
     var serviceReady: Bool { serviceStatus == "enabled" }
+    var serviceVersionMismatch: Bool { !serviceReady && hasOldService }
     var isDraftAutoRelay: Bool { relay == Self.autoRelayValue }
     var isRunningAutoRelay: Bool { running && autoRelay }
     var autoRelayHealthy: Bool { ["ready", "degraded"].contains(autoRelayState) }
     var isRelayOnlyActive: Bool { configuredServer.isEmpty }
-    var manualLatencyAllowed: Bool { isRunningAutoRelay ? false : (!running ? !isDraftAutoRelay : true) }
+    /// 手动测速是否允许（不绑定 `sceneActive`，避免用户手测期间切换窗口被误判丢弃结果）。
+    var manualLatencyAllowed: Bool {
+        if isRunningAutoRelay { return false }
+        if !running { return !isDraftAutoRelay }
+        return !supportsNetworkRecovery || linkState == "ready"
+    }
+
+    /// 后台定时测速与自动补测门控：仅在前台且允许手动测速时运行。
+    private var backgroundLatencyAllowed: Bool {
+        sceneActive && manualLatencyAllowed
+    }
+    private var shouldSyncLinkStatus: Bool {
+        running && stateKnown && !recoveryNeeded && (autoRelay || supportsNetworkRecovery)
+    }
 
     /// 覆盖目标订阅、选择值、静态出口及主/备订阅缓存版本变化，自动模式下其他订阅更新也会刷新预热。
     var prewarmKey: String {
@@ -347,18 +469,80 @@ struct ExitLocation: Decodable {
         return "\(subscriptionUID)\n\(selected ?? "")\n\(relay)\n\(versions)"
     }
 
-    var shouldOfferStop: Bool { running || !stateKnown || recoveryNeeded }
-    var hasVerifiedCurrentExit: Bool { !exitIP.isEmpty && (!isRunningAutoRelay || autoRelayHealthy) }
-
-    var connectionVerified: Bool {
-        if isRunningAutoRelay && !autoRelayHealthy {
+    var shouldOfferStop: Bool { serviceReady && (running || !stateKnown || recoveryNeeded) }
+    var hasVerifiedCurrentExit: Bool {
+        if supportsNetworkRecovery
+            && (linkState != "ready" || !tunHealthy || silentVerifying || silentVerifyScheduled || silentVerifyExhausted) {
             return false
         }
-        return running && stateKnown && tun && !exitIP.isEmpty && verifiedAt != nil && !error
+
+        return !exitIP.isEmpty && (!isRunningAutoRelay || autoRelayHealthy)
+    }
+
+    var connectionVerified: Bool {
+        running && stateKnown && tun && hasVerifiedCurrentExit && verifiedAt != nil && !error
+    }
+
+    init() {
+        registerDarwinObserver()
+    }
+
+    deinit {
+        if darwinObserverRegistered {
+            CFNotificationCenterRemoveObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque(),
+                nil,
+                nil
+            )
+        }
+        darwinDebounceTask?.cancel()
+        autoStatusPollTask?.cancel()
+        silentVerifyTask?.cancel()
+        silentVerifyRetryTask?.cancel()
+        latencySchedule?.cancel()
+        latencyKickoff?.cancel()
+    }
+
+    /// 注册系统 Darwin 通知监听，在后台也由特权服务零轮询唤醒状态同步。
+    private func registerDarwinObserver() {
+        guard !darwinObserverRegistered else { return }
+
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        let name = CFNotificationName(networkStateChangedNotification as CFString)
+        let callback: CFNotificationCallback = { _, observer, _, _, _ in
+            guard let observer else { return }
+            let model = Unmanaged<Model>.fromOpaque(observer).takeUnretainedValue()
+            Task { @MainActor in
+                model.handleDarwinStateSignal()
+            }
+        }
+
+        CFNotificationCenterAddObserver(center, observer, callback, name.rawValue, nil, .deliverImmediately)
+        darwinObserverRegistered = true
+    }
+
+    /// 对短时间内的多次 Darwin 信号做 150ms 合并防抖，再同步一次服务快照。
+    private func handleDarwinStateSignal() {
+        darwinDebounceTask?.cancel()
+        darwinDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.darwinDebounceTask = nil
+            await self.syncLinkStatusOnce()
+        }
     }
 
     var serviceLabel: String {
-        if serviceReady { return "网络服务已启用" }
+        if serviceReady {
+            return "网络服务已启用"
+        }
+
+        if serviceVersionMismatch {
+            return "需要更新网络服务"
+        }
+
         return "网络服务尚未安装"
     }
 
@@ -387,54 +571,120 @@ struct ExitLocation: Decodable {
         isRunningAutoRelay && activeAutoSubscriptions[uid] != nil
     }
 
-    /// 切换窗口前后台状态：回到前台时先发起一次轻量心跳同步，仅在代次或运行态变化时再拉全量状态。
+    /// 切换窗口前后台状态：后台停止所有周期定时器但保留 Darwin 监听，回前台立即同步并按门控恢复定时器。
     /// - Parameter active: 窗口是否处于活跃状态。
     func setSceneActive(_ active: Bool) {
         sceneActive = active
         if active {
             refreshServiceStatus()
             reconcileAutoStatusPolling()
-            if isRunningAutoRelay && stateKnown && !recoveryNeeded && !busy {
-                Task { await self.pollAutoRelayStatusOnce() }
+            if shouldSyncLinkStatus && !busy {
+                Task { await self.syncLinkStatusOnce() }
+            }
+            startLatencySchedule()
+            // 距上次后台测速超过 10 分钟（或尚未测过）且满足门控时，回前台按需补测 1 轮。
+            if backgroundLatencyAllowed && (lastBackgroundLatency.map { Date().timeIntervalSince($0) >= 600 } ?? true) {
+                requestBackgroundLatency()
             }
             return
         }
 
         stopAutoStatusPolling()
+        stopLatencySchedule()
     }
 
+    /// 同步当前应用签名对应的网络服务注册状态与旧服务产物检测结果。
     func refreshServiceStatus() {
         serviceStatus = serviceRegistrationStatus()
+        hasOldService = hasInstalledServiceArtifacts()
     }
 
+    /// 安装网络服务前收口在途后台任务，避免清理旧运行态后仍被旧子进程写回过期文件。
+    private func cancelBackgroundTasksForServiceInstall() {
+        autoUpdateCheckTask?.cancel()
+        autoUpdateCheckTask = nil
+
+        let hadLatency = latencyTask != nil
+        let hadDeferred = deferredCheckTask != nil
+        stopManualLatencyTasks()
+        deferredCheckTask?.cancel()
+        deferredCheckTask = nil
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        locationTask?.cancel()
+        locationTask = nil
+        loadingExitLocation = false
+
+        // 通过协作取消标记通知已启动的测速/补检进程自行收尾，避免强杀遗留临时内核。
+        let standaloneDir = userStandaloneDataURL()
+        guard FileManager.default.fileExists(atPath: standaloneDir.path) else {
+            return
+        }
+
+        if hadLatency {
+            FileManager.default.createFile(atPath: standaloneDir.appendingPathComponent("node-delays.cancel").path, contents: nil)
+        }
+
+        if hadDeferred {
+            FileManager.default.createFile(atPath: standaloneDir.appendingPathComponent("deferred-checks.cancel").path, contents: nil)
+        }
+    }
+
+    /// 统一写入底部状态文案，并同步记录其是否源自链路恢复错误。
+    /// - Parameters:
+    ///   - text: 展示给用户的状态消息。
+    ///   - isLinkError: 为 true 时表示源自 `serviceError` 或链路未就绪时的 `verify` 报错。
+    func setMessage(_ text: String, isLinkError: Bool = false) {
+        message = text
+        messageIsLinkError = isLinkError
+    }
+
+    /// 请求管理员授权安装或更新网络服务，并在安装前中止在途后台任务。
     func registerService() {
-        guard !busy else { return }
+        guard !busy else {
+            return
+        }
+
+        cancelBackgroundTasksForServiceInstall()
         busy = true
-        message = "请在系统弹窗中输入管理员密码，安装网络服务…"
+        setMessage(serviceVersionMismatch
+            ? "请在系统弹窗中输入管理员密码，更新网络服务并清理旧运行态…"
+            : "请在系统弹窗中输入管理员密码，安装网络服务…")
         error = false
+
         Task {
             // 管理员授权弹窗会等待用户输入，放到后台避免界面卡住。
             let result = await Task.detached { registerNetworkService() }.value
             busy = false
             refreshServiceStatus()
             error = result["ok"] as? Bool != true
-            message = result[error ? "error" : "message"] as? String ?? "网络服务安装结果未知，请刷新。"
-            if !error { load(verify: false) }
+            let installMessage = result[error ? "error" : "message"] as? String ?? "网络服务安装结果未知，请刷新。"
+            setMessage(installMessage)
+            if !error {
+                load(verify: false, preservedMessage: installMessage)
+            }
         }
     }
 
-    func load(verify: Bool = true) {
+    /// 读取本机配置与服务运行状态；可选在确认已连接后追加实测。
+    /// - Parameters:
+    ///   - verify: 刷新后是否自动实测当前出口。
+    ///   - preservedMessage: 成功后需保留在界面的提示（例如服务安装或清理摘要）。
+    func load(verify: Bool = true, preservedMessage: String? = nil) {
         // 主动刷新或重新打开时才追加实测；自动模式仅在 ready/degraded 时触发，避免在 probing/unavailable 盲打 REJECT。
         refreshServiceStatus()
-        call(["op": "status"]) { ok in
-            let canVerify = !self.isRunningAutoRelay || self.autoRelayHealthy
-            if ok && verify && self.running && self.stateKnown && !self.recoveryNeeded && canVerify {
-                self.call(["op": "verify"])
+        call(["op": "status"], preservedMessage: preservedMessage) { ok in
+            if ok && verify && self.running && self.stateKnown && !self.recoveryNeeded {
+                if self.supportsNetworkRecovery {
+                    self.reconcileSilentVerification()
+                } else if !self.isRunningAutoRelay || self.autoRelayHealthy {
+                    self.call(["op": "verify"])
+                }
             }
             if ok {
                 self.prewarm()
-                if self.manualLatencyAllowed {
-                    self.startLatencySchedule()
+                self.startLatencySchedule()
+                if self.backgroundLatencyAllowed {
                     self.requestBackgroundLatency()
                 }
             }
@@ -447,13 +697,23 @@ struct ExitLocation: Decodable {
     }
 
     /// 已连接时选中另一个中转节点即切换过去，无需再点「应用所选出口」；后端事务验证出口，失败自动恢复原节点。
-    /// 未连接时只记住选择，草稿切到自动模式时顺带取消在途手测，仍由用户点「开始连接」接管网络。
+    /// 未连接时只记住选择，切到自动模式取消在途手测，切到手动节点时按需触发后台补测。
     func chooseRelay(_ name: String) {
-        if !running && name == Self.autoRelayValue {
-            stopManualLatencyTasks()
+        if !running {
+            if name == Self.autoRelayValue {
+                stopManualLatencyTasks()
+                stopLatencySchedule()
+                return
+            }
+
+            startLatencySchedule()
+            if nodes.contains(where: { nodeDelays[$0] == nil }) {
+                requestBackgroundLatency()
+            }
+            return
         }
 
-        guard running, stateKnown, !recoveryNeeded, !busy, name != activeRelay else { return }
+        guard stateKnown, !recoveryNeeded, !busy, name != activeRelay else { return }
         call(["op": "switch", "id": selected ?? "", "relay": name])
     }
 
@@ -510,7 +770,7 @@ struct ExitLocation: Decodable {
         testingNodeNames = []
         latencyProgress = ""
         testingLatencies = false
-        message = "已取消测速，保留已测结果。"
+        setMessage("已取消测速，保留已测结果。")
     }
 
     private func stopManualLatencyTasks() {
@@ -526,7 +786,7 @@ struct ExitLocation: Decodable {
     /// 一次请求测完所选节点（后端并发 16、单节点 5 秒）。后台测速静默进行，旧结果保留到新结果到达；
     /// 运行自动模式或离线草稿为自动时禁止启动，避免与自动池探测并发。
     func testNodeLatencies(onlySelected: Bool = false, background: Bool = false) {
-        guard manualLatencyAllowed else { return }
+        guard background ? backgroundLatencyAllowed : manualLatencyAllowed else { return }
         // 手动点击时恰有后台测速在跑：直接展示它的进度，不重复发起。
         if testingLatencies && !background && latencyProgress.isEmpty { latencyProgress = "正在测速…"; return }
         guard !busy, !testingLatencies, stateKnown, !recoveryNeeded, !subscriptionUID.isEmpty else { return }
@@ -543,7 +803,7 @@ struct ExitLocation: Decodable {
         } else {
             testingNodeNames = Set(names)
             latencyProgress = onlySelected ? "正在测当前节点…" : "正在测全部 \(names.count) 个节点…"
-            message = ""
+            setMessage("")
         }
         latencyTask = Task {
             let result = await backendReply(["op": "node_delays", "subscription_uid": uid, "names": names])
@@ -557,35 +817,50 @@ struct ExitLocation: Decodable {
             if result["ok"] as? Bool == true, result["subscription_uid"] as? String == uid,
                let values: [String: NodeDelay] = decode(result["node_delays"]) {
                 nodeDelays.merge(values) { _, new in new }
-                if !background { message = "测速完成。" }
+                if !background { setMessage("测速完成。") }
             } else if !background {
-                message = result["error"] as? String ?? "节点延迟检测失败，请刷新后重试。"
+                setMessage(result["error"] as? String ?? "节点延迟检测失败，请刷新后重试。")
             }
         }
     }
 
-    /// 应用打开期间每 10 分钟后台测速一轮；自动模式运行中或离线草稿为自动时跳过。
+    /// 仅在前台且满足手动测速门控时运行 10 分钟定时测速，避免后台或恢复阶段占用 CPU 与带宽。
     private func startLatencySchedule() {
+        guard backgroundLatencyAllowed else {
+            stopLatencySchedule()
+            return
+        }
+
         guard latencySchedule == nil else { return }
-        latencySchedule = Task {
+
+        latencySchedule = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 600 * 1_000_000_000)
-                if manualLatencyAllowed {
-                    testNodeLatencies(background: true)
+                guard !Task.isCancelled, let self else { return }
+                if self.backgroundLatencyAllowed {
+                    self.testNodeLatencies(background: true)
                 }
             }
         }
     }
 
-    /// 打开应用、换订阅、连接成功或出现未测节点时补测一轮；自动模式运行中暂停补测。
+    /// 停止手动测速周期定时器与延迟补测任务，不中止用户已点击发起的单次测速。
+    private func stopLatencySchedule() {
+        latencySchedule?.cancel()
+        latencySchedule = nil
+        latencyKickoff?.cancel()
+        latencyKickoff = nil
+    }
+
+    /// 打开应用、换订阅、连接成功或出现未测节点时补测一轮；后台或自动模式运行中暂停补测。
     private func requestBackgroundLatency() {
-        guard manualLatencyAllowed else { return }
+        guard backgroundLatencyAllowed else { return }
         if let last = lastBackgroundLatency, Date().timeIntervalSince(last) < 60 { return }
         latencyKickoff?.cancel()
         latencyKickoff = Task {
             for _ in 0..<40 {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if Task.isCancelled || !manualLatencyAllowed { return }
+                if Task.isCancelled || !backgroundLatencyAllowed { return }
                 if !busy && !testingLatencies && stateKnown {
                     testNodeLatencies(background: true)
                     return
@@ -596,27 +871,51 @@ struct ExitLocation: Decodable {
 
     /// 启动时（后端限制为每 24 小时一次）或手动检查 GitHub 最新 Release；发现新版本时弹窗。
     /// 手动检查不占用 busy 状态，其他操作进行中也可检查；结果始终以弹窗告知。
+    /// - Parameter manual: 是否为用户主动触发；自动检查支持在安装服务前立即终止子进程。
     func checkForUpdates(manual: Bool) {
         if manual {
-            guard !checkingUpdate else { return }
+            guard !checkingUpdate else {
+                return
+            }
             checkingUpdate = true
+        } else {
+            autoUpdateCheckTask?.cancel()
         }
-        Task {
-            let reply = await backendReply(["op": "check_update", "force": manual])
-            if manual { checkingUpdate = false }
+
+        let task = Task {
+            let reply = await backendReply(["op": "check_update", "force": manual], terminateOnCancel: !manual)
+            if manual {
+                checkingUpdate = false
+            } else {
+                guard !Task.isCancelled else {
+                    return
+                }
+                autoUpdateCheckTask = nil
+            }
+
             if reply["ok"] as? Bool == true, reply["available"] as? Bool == true, let info: UpdateInfo = decode(reply) {
                 updatePrompt = .available(info)
-            } else if manual {
-                if reply["ok"] as? Bool == true {
-                    let current = reply["current"] as? String ?? UpdateSource.currentVersion
-                    let latest = reply["latest"] as? String ?? current
-                    updatePrompt = .result(UpdateCheckResult(title: "已是最新版本",
-                        detail: "当前版本 v\(current)，GitHub 上的最新发布为 v\(latest)。"))
-                } else {
-                    updatePrompt = .result(UpdateCheckResult(title: "检查更新失败",
-                        detail: reply["error"] as? String ?? "检查更新失败，请稍后重试。"))
-                }
+                return
             }
+
+            guard manual else {
+                return
+            }
+
+            if reply["ok"] as? Bool == true {
+                let current = reply["current"] as? String ?? UpdateSource.currentVersion
+                let latest = reply["latest"] as? String ?? current
+                updatePrompt = .result(UpdateCheckResult(title: "已是最新版本",
+                    detail: "当前版本 v\(current)，GitHub 上的最新发布为 v\(latest)。"))
+                return
+            }
+
+            updatePrompt = .result(UpdateCheckResult(title: "检查更新失败",
+                detail: reply["error"] as? String ?? "检查更新失败，请稍后重试。"))
+        }
+
+        if !manual {
+            autoUpdateCheckTask = task
         }
     }
 
@@ -624,29 +923,31 @@ struct ExitLocation: Decodable {
     func installUpdate(_ info: UpdateInfo) {
         guard !busy else { return }
         let bundle = Bundle.main.bundleURL
+        // 同时核对父目录与应用包自身可写，防止替换后无法删除旧包导致自更新中断。
         guard FileManager.default.isWritableFile(atPath: bundle.deletingLastPathComponent().path),
+              FileManager.default.isWritableFile(atPath: bundle.path),
               let script = Bundle.main.resourceURL?.appendingPathComponent("update.sh") else {
             if let page = URL(string: info.page) { NSWorkspace.shared.open(page) }
-            message = "当前位置没有写入权限，已打开下载页，请手动安装新版本。"
+            setMessage("当前位置没有写入权限，已打开下载页，请手动安装新版本。")
             return
         }
         busy = true
         error = false
         Task {
             if running || !stateKnown {
-                message = "正在停止连接…"
+                setMessage("正在停止连接…")
                 let stopped = await backendReply(["op": "stop"])
                 guard stopped["ok"] as? Bool == true, stopped["running"] as? Bool != true else {
                     busy = false; error = true
-                    message = stopped["error"] as? String ?? "无法停止连接，已取消更新。"
+                    setMessage(stopped["error"] as? String ?? "无法停止连接，已取消更新。")
                     return
                 }
             }
-            message = "正在下载 v\(info.latest)…"
+            setMessage("正在下载 v\(info.latest)…")
             let reply = await backendReply(["op": "download_update", "url": info.url, "sha256": info.sha256, "version": info.latest])
             guard reply["ok"] as? Bool == true, let dmg = reply["path"] as? String else {
                 busy = false; error = true
-                message = reply["error"] as? String ?? "下载更新失败。"
+                setMessage(reply["error"] as? String ?? "下载更新失败。")
                 return
             }
             // 替换期间旧应用包会被移走，先把脚本复制到临时目录再运行。
@@ -661,10 +962,10 @@ struct ExitLocation: Decodable {
                 try task.run()
             } catch {
                 busy = false; self.error = true
-                message = "无法启动更新程序。"
+                setMessage("无法启动更新程序。")
                 return
             }
-            message = "正在安装 v\(info.latest)，应用将自动重新打开…"
+            setMessage("正在安装 v\(info.latest)，应用将自动重新打开…")
             NSApplication.shared.terminate(nil)
         }
     }
@@ -672,13 +973,22 @@ struct ExitLocation: Decodable {
     /// 执行前台操作，按当前连接状态接收结果。
     /// - Parameters:
     ///   - request: 后端操作及参数。
+    ///   - preservedMessage: 成功后保留的既有提示（用于失败回滚后的自动补测，避免覆盖失败原因）。
     ///   - completion: 接收本次操作是否成功的回调。
-    func call(_ request: [String: Any], completion: ((Bool) -> Void)? = nil) {
+    func call(_ request: [String: Any], preservedMessage: String? = nil, completion: ((Bool) -> Void)? = nil) {
         guard !busy else { completion?(false); return }
 
         let op = request["op"] as? String ?? ""
         operationVersion += 1
         stopAutoStatusPolling()
+        // 非 NETWORK_OPS 操作在后端不会中止 silent_verify；仅在会改路由或替代核验的操作前取消，避免撞锁耗尽重试。
+        let cancelsSilentVerify = [
+            "start", "switch", "stop", "restore", "select_subscription",
+            "update_subscription", "set_global_static", "set_whitelist", "verify"
+        ].contains(op)
+        if cancelsSilentVerify {
+            cancelSilentVerification()
+        }
         busy = true
         checking = op == "verify"
         error = false
@@ -732,46 +1042,73 @@ struct ExitLocation: Decodable {
                     autoUnavailableBanner = originalError
                 }
                 refreshServiceStatus()
-                message = originalError
+                let isLinkVerifyError = op == "verify"
+                    && ((!serviceError.isEmpty && originalError == serviceError)
+                        || (supportsNetworkRecovery && running && (!tunHealthy || linkState != "ready"))
+                        || originalError.contains("当前无可用物理网络")
+                        || originalError.contains("网络切换中，正在自动恢复")
+                        || originalError.contains("当前网络暂不可通")
+                        || originalError.contains("整机 TUN 路由未生效"))
+                setMessage(originalError, isLinkError: isLinkVerifyError)
                 error = true
                 busy = false
                 reconcileAutoStatusPolling()
                 completion?(false)
-                reverifyIfCleared(clearsExit && op != "verify")
+                if op != "verify" {
+                    reconcileSilentVerification()
+                }
+                reverifyIfCleared(clearsExit && op != "verify", preservedFailure: originalError)
+                flushPendingLinkStatusSync()
                 return
             }
 
-            message = result["message"] as? String ?? ""
+            setMessage(preservedMessage ?? (result["message"] as? String ?? ""))
             if op == "start" {
                 let elapsed = ProcessInfo.processInfo.systemUptime - beganAt
                 message += String(format: " 本次连接用时 %.1f 秒。", elapsed)
-                if manualLatencyAllowed { requestBackgroundLatency() }
+                if backgroundLatencyAllowed { requestBackgroundLatency() }
             }
-            if !serviceError.isEmpty { error = true; if message.isEmpty { message = serviceError } }
-            if recoveryNeeded { error = true; if message.isEmpty { message = "上次配置操作未完成，请停止连接后恢复管理。" } }
+            if !serviceError.isEmpty { error = true; if message.isEmpty { setMessage(serviceError, isLinkError: true) } }
+            if recoveryNeeded { error = true; if message.isEmpty { setMessage("上次配置操作未完成，请停止连接后恢复管理。") } }
             busy = false
             reconcileAutoStatusPolling()
+            if op != "verify" {
+                reconcileSilentVerification()
+            }
             completion?(true)
             reverifyIfCleared(clearsExit && op != "verify")
+            flushPendingLinkStatusSync()
         }
     }
 
     /// 操作前清空了出口检测，但结果没有带回新出口且仍在连接时重新实测；自动模式仅在 ready/degraded 时触发，
     /// 禁止在内部回滚后的 probing/unavailable/unknown 期间盲打 REJECT 并覆盖真实报错。
-    private func reverifyIfCleared(_ cleared: Bool) {
+    /// - Parameters:
+    ///   - cleared: 本次操作前是否清空了出口验证状态。
+    ///   - preservedFailure: 失败回滚后补测时需保留的原失败提示。
+    private func reverifyIfCleared(_ cleared: Bool, preservedFailure: String? = nil) {
         let canAutoVerify = !isRunningAutoRelay || autoRelayHealthy
         guard cleared, running, stateKnown, !recoveryNeeded, canAutoVerify, exitIP.isEmpty else { return }
-        call(["op": "verify"])
+        if supportsNetworkRecovery {
+            reconcileSilentVerification()
+            return
+        }
+        call(["op": "verify"], preservedMessage: preservedFailure)
     }
 
     private func markStateUnknown(_ reason: String?) {
         stateKnown = false
         stopAutoStatusPolling()
+        pendingLinkStatusSync = false
+        cancelSilentVerification(resetRetry: true)
+        verifiedKey = nil
         clearExitVerification()
         serviceError = reason ?? "无法确认网络服务状态，请刷新或尝试停止连接。"
     }
 
-    private func clearExitVerification() {
+    /// 清理当前出口实测结果；切网重测时可保留 `lastKnownExitLocation` 供相同静态 IP 复用。
+    /// - Parameter preserveLocationCache: 为 true 时保留最近一次成功的归属地缓存。
+    private func clearExitVerification(preserveLocationCache: Bool = false) {
         exitIP = ""
         verifiedAt = nil
         locationRequestID = UUID()
@@ -781,54 +1118,84 @@ struct ExitLocation: Decodable {
         deferredCheckTask = nil
         exitLocation = nil
         loadingExitLocation = false
+        if !preserveLocationCache {
+            lastKnownExitLocation = nil
+        }
     }
 
+    /// 在连接事务提交后后台补测代理端口出口与网页连通性；失败仅提示，线路失效时按服务能力收口。
+    /// - Parameter ip: 连接事务已验证的公网出口 IP。
     private func runDeferredChecks(for ip: String) {
         deferredCheckTask?.cancel()
         let requestID = locationRequestID
+
         // TUN 出口与 DNS 接管已在连接事务中验证；代理端口与网页连通性在后台补测，失败只提示、不回滚。
         deferredCheckTask = Task {
             let result = await backendReply(["op": "deferred_checks"])
             guard !Task.isCancelled, locationRequestID == requestID, exitIP == ip,
-                  running, stateKnown, verifiedAt != nil else { return }
+                  running, stateKnown, verifiedAt != nil else {
+                return
+            }
+
             deferredCheckTask = nil
             guard let check = result["deferred_checks"] as? [String: Any],
-                  let status = check["status"] as? String, status != "ok" else { return }
+                  let status = check["status"] as? String, status != "ok" else {
+                return
+            }
+
             if status == "stale" {
+                if supportsNetworkRecovery {
+                    // 补检期间中转或网络发生切换，清掉旧实测并主动拉齐快照以触发静默重检。
+                    clearExitVerification(preserveLocationCache: true)
+                    cancelSilentVerification(resetRetry: true)
+                    await syncLinkStatusOnce()
+                    return
+                }
+
                 clearExitVerification()
                 relayChangedNotice = check["message"] as? String ?? "线路已变化，请重新检测出口"
                 return
             }
-            guard check["ip"] as? String == ip else { return }
+
+            guard check["ip"] as? String == ip else {
+                return
+            }
+
             let detail = check["message"] as? String ?? ""
-            if status == "failure" { error = true }
+            if status == "failure" {
+                error = true
+            }
             message += (message.isEmpty ? "" : " ") + "连接后检测：" + (detail.isEmpty ? "未完成。" : detail)
         }
     }
 
-    /// 更新自动选点状态并维护一次性非模态不可用提示（恢复后清除，退避重试期间不重复弹出）。
+    /// 更新自动选点状态并维护一次性非模态不可用提示；切网未通网期间抑制弹窗，同网稳态照常提醒。
+    /// - Parameter nextState: 服务返回的 `auto_relay_state`。
     private func updateAutoRelayState(_ nextState: String) {
+        let suppressBanner = supportsNetworkRecovery && linkState != "ready"
         if nextState == "unavailable" {
-            let key = "\(autoGeneration)-\(selectionVersion)"
-            if autoRelayState != "unavailable" && unavailableNoticeKey != key {
-                autoUnavailableBanner = "暂无可用中转，代理连接可能受阻，正在等待恢复。"
-                unavailableNoticeKey = key
+            if !suppressBanner {
+                let key = "\(autoGeneration)-\(selectionVersion)"
+                if autoRelayState != "unavailable" && unavailableNoticeKey != key {
+                    autoUnavailableBanner = "暂无可用中转，代理连接可能受阻，正在等待恢复。"
+                    unavailableNoticeKey = key
+                }
             }
-            autoRelayState = nextState
+            if autoRelayState != nextState { autoRelayState = nextState }
             return
         }
 
         if ["ready", "degraded", "inactive"].contains(nextState) {
-            autoUnavailableBanner = ""
+            if !autoUnavailableBanner.isEmpty { autoUnavailableBanner = "" }
             unavailableNoticeKey = ""
         }
 
-        autoRelayState = nextState
+        if autoRelayState != nextState { autoRelayState = nextState }
     }
 
-    /// 窗口活跃、运行自动模式且无前台操作时，每 5 秒通过本机 XPC 心跳读取服务内存摘要。
+    /// 前台安全网轮询：支持 `network_recovery_v1` 时覆盖自动+手动模式并放宽到 15 秒，旧服务维持 5 秒。
     private func reconcileAutoStatusPolling() {
-        guard sceneActive, isRunningAutoRelay, stateKnown, !recoveryNeeded, !busy else {
+        guard sceneActive, shouldSyncLinkStatus, !busy else {
             stopAutoStatusPolling()
             return
         }
@@ -837,11 +1204,12 @@ struct ExitLocation: Decodable {
             return
         }
 
+        let intervalSeconds: UInt64 = supportsNetworkRecovery ? 15 : 5
         autoStatusPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5 * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: intervalSeconds * 1_000_000_000)
                 if Task.isCancelled { return }
-                await self?.pollAutoRelayStatusOnce()
+                await self?.syncLinkStatusOnce()
             }
         }
     }
@@ -882,6 +1250,8 @@ struct ExitLocation: Decodable {
     /// 同步自动选点版本，在覆盖旧版本前清除失效的出口和在途补检。
     /// - Parameter result: 服务心跳或后端全量状态，局部回复不更新版本。
     private func updateAutoVersion(_ result: [String: Any]) {
+        guard autoRelay else { return }
+
         guard let generation = result["auto_generation"] as? String,
               let network = result["network_generation"] as? Int,
               let selection = result["selection_version"] as? Int else {
@@ -890,103 +1260,503 @@ struct ExitLocation: Decodable {
 
         // 窗口失活期间会暂停心跳，回到前台的全量状态可能是换网后的首个通知。
         if !autoGeneration.isEmpty && !matchesAutoExit(result) {
-            clearExitVerification()
-            relayChangedNotice = "线路已变化，请重新检测出口"
+            clearExitVerification(preserveLocationCache: supportsNetworkRecovery)
+            cancelSilentVerification(resetRetry: true)
+            if !supportsNetworkRecovery {
+                relayChangedNotice = "线路已变化，请重新检测出口"
+            }
         }
 
-        autoGeneration = generation
+        if autoGeneration != generation { autoGeneration = generation }
         networkGeneration = network
-        selectionVersion = selection
+        if selectionVersion != selection { selectionVersion = selection }
     }
 
-    /// 在后台读取一次 XPC 摘要，只在窗口和前台操作仍匹配时更新活动线路。
-    private func pollAutoRelayStatusOnce() async {
-        guard sceneActive, isRunningAutoRelay, stateKnown, !recoveryNeeded, !busy else {
+    /// 消费 `busy` 或在途同步期间积压的链路快照补拉请求，避免错过后台 Darwin 唤醒。
+    private func flushPendingLinkStatusSync() {
+        guard pendingLinkStatusSync, shouldSyncLinkStatus, !busy else {
             return
+        }
+
+        pendingLinkStatusSync = false
+        Task { [weak self] in
+            await self?.syncLinkStatusOnce()
+        }
+    }
+
+    /// 在后台读取一次 XPC 摘要（不门控 `sceneActive`，供 Darwin 唤醒在后台完成静默核验）。
+    /// - Returns: 本次实际发起 XPC 查询但服务返回失败时为 false；其余情况（成功或已记为待补拉）为 true。
+    @discardableResult
+    private func syncLinkStatusOnce() async -> Bool {
+        guard shouldSyncLinkStatus else {
+            return true
+        }
+
+        if busy {
+            // 前台操作期间到达的 Darwin 信号或补检 stale 记为待补拉，避免 busy 结束后丢唤醒。
+            pendingLinkStatusSync = true
+            return true
         }
 
         let capturedOpVersion = operationVersion
-        guard autoStatusPollInFlightOpVersion != capturedOpVersion else {
-            return
+        // 后台无周期定时器；在途请求期间到达的 Darwin 信号记为待补拉，避免丢唤醒。
+        if autoStatusPollInFlightOpVersion == capturedOpVersion {
+            pendingLinkStatusSync = true
+            return true
         }
 
-        let capturedGen = autoGeneration
+        let capturedAutoGen = autoGeneration
+        let capturedConfigGen = configGeneration
         autoStatusPollInFlightOpVersion = capturedOpVersion
+        defer {
+            if autoStatusPollInFlightOpVersion == capturedOpVersion {
+                autoStatusPollInFlightOpVersion = nil
+                if operationVersion == capturedOpVersion {
+                    flushPendingLinkStatusSync()
+                }
+            }
+        }
 
         let reply = await Task.detached(priority: .utility) {
             serviceRequest(["op": "auto_relay_status"])
         }.value
 
-        if autoStatusPollInFlightOpVersion == capturedOpVersion {
-            autoStatusPollInFlightOpVersion = nil
-        }
-
         guard !Task.isCancelled,
-              sceneActive,
               !busy,
               operationVersion == capturedOpVersion,
               running,
               stateKnown,
-              autoRelay else {
-            return
+              (autoRelay || supportsNetworkRecovery) else {
+            return true
         }
 
         // 心跳暂时不可读只标为待确认，不触发重连、验证或重载。
         guard reply["ok"] as? Bool == true else {
-            autoRelayState = "unknown"
-            return
+            if autoRelay && autoRelayState != "unknown" {
+                autoRelayState = "unknown"
+            }
+            return false
+        }
+
+        if let caps = reply["capabilities"] as? [String] {
+            let nextSupport = caps.contains(networkRecoveryCapability)
+            if supportsNetworkRecovery != nextSupport { supportsNetworkRecovery = nextSupport }
         }
 
         let stillRunning = reply["running"] as? Bool ?? false
         let stillAuto = reply["auto_relay"] as? Bool ?? false
-        guard stillRunning && stillAuto else {
+        guard stillRunning && (stillAuto == autoRelay) else {
             stopAutoStatusPolling()
             load(verify: false)
+            return true
+        }
+
+        let incomingConfigGen = reply["config_generation"] as? String ?? ""
+        let incomingAutoGen = reply["auto_generation"] as? String ?? ""
+        let genChanged = supportsNetworkRecovery
+            ? (!capturedConfigGen.isEmpty && !incomingConfigGen.isEmpty && incomingConfigGen != capturedConfigGen)
+            : (!capturedAutoGen.isEmpty && !incomingAutoGen.isEmpty && incomingAutoGen != capturedAutoGen)
+        if genChanged {
+            stopAutoStatusPolling()
+            load(verify: false)
+            return true
+        }
+
+        // 先同步 linkState 与 tun，让随后的 updateAutoRelayState 按最新链路状态决定是否抑制横幅。
+        if supportsNetworkRecovery {
+            let previousLinkState = linkState
+            let nextLinkState = reply["link_state"] as? String ?? linkState
+            let nextTunHealthy = reply["tun_healthy"] as? Bool ?? tunHealthy
+            let nextServiceError = reply["service_error"] as? String ?? ""
+
+            if !incomingConfigGen.isEmpty && configGeneration != incomingConfigGen {
+                configGeneration = incomingConfigGen
+            }
+            if linkState != nextLinkState { linkState = nextLinkState }
+            if tunHealthy != nextTunHealthy { tunHealthy = nextTunHealthy }
+            if tun != nextTunHealthy { tun = nextTunHealthy }
+
+            if nextLinkState == "ready" && nextTunHealthy {
+                if !serviceError.isEmpty { serviceError = "" }
+            } else if nextLinkState == "tun_conflict" {
+                if serviceError.isEmpty {
+                    serviceError = "内核运行中，但整机 TUN 路由未生效；请停止后检查其他 VPN。"
+                }
+            } else if previousLinkState == "tun_conflict"
+                        && ["recovering", "waiting", "ready"].contains(nextLinkState)
+                        && nextServiceError.isEmpty
+                        && !serviceError.isEmpty {
+                // 冲突态切入恢复/等待/就绪且服务未再回报错误时，清掉遗留冲突提示。
+                serviceError = ""
+            }
+
+            if !stillAuto, let nextNetGen = reply["network_generation"] as? Int {
+                if !capturedConfigGen.isEmpty && nextNetGen != networkGeneration {
+                    clearExitVerification(preserveLocationCache: true)
+                    cancelSilentVerification(resetRetry: true)
+                }
+                networkGeneration = nextNetGen
+            }
+        }
+
+        if stillAuto {
+            let incomingState = reply["auto_relay_state"] as? String ?? "unknown"
+            let previousState = autoRelayState
+            updateAutoVersion(reply)
+            updateAutoRelayState(incomingState)
+
+            let exposed = ["ready", "degraded"].contains(incomingState)
+            let nextRelayName = exposed ? (reply["active_relay"] as? String ?? "") : ""
+            let nextSubUID = exposed ? (reply["active_subscription_uid"] as? String ?? "") : ""
+            let nextFallback = exposed ? (reply["active_fallback"] as? Bool ?? false) : false
+            let nextDelayMs = exposed ? (reply["active_relay_delay_ms"] as? Int) : nil
+
+            // 按新 UID 直接计算名称并比对赋值，避免每轮先置空触发多余 SwiftUI 重绘。
+            let fallbackName = nextSubUID == activeSubscriptionUID ? activeSubscriptionName : ""
+            let nextSubName = exposed ? (nextSubUID.isEmpty ? "" : (
+                subscriptions.first(where: { $0.uid == nextSubUID })?.name
+                ?? activeAutoSubscriptions[nextSubUID].flatMap { $0.isEmpty ? nil : $0 }
+                ?? (fallbackName.isEmpty ? "未知订阅" : fallbackName)
+            )) : ""
+
+            if activeAutoRelayName != nextRelayName { activeAutoRelayName = nextRelayName }
+            if activeSubscriptionUID != nextSubUID { activeSubscriptionUID = nextSubUID }
+            if activeFallback != nextFallback { activeFallback = nextFallback }
+            if activeRelayDelayMs != nextDelayMs { activeRelayDelayMs = nextDelayMs }
+            if activeSubscriptionName != nextSubName { activeSubscriptionName = nextSubName }
+
+            if !exposed && previousState != incomingState && isRelayOnlyActive && !exitIP.isEmpty {
+                clearExitVerification(preserveLocationCache: supportsNetworkRecovery)
+            }
+        }
+
+        if supportsNetworkRecovery {
+            if linkState == "ready" {
+                startLatencySchedule()
+            } else {
+                stopLatencySchedule()
+            }
+            reconcileSilentVerification()
+        }
+
+        return true
+    }
+
+    /// 计算当前待核验链路对应的版本键；仅自动仅中转模式绑定 `selectionVersion`。
+    private func currentTargetVerifyKey() -> VerifiedExitKey {
+        VerifiedExitKey(
+            configGen: configGeneration,
+            netGen: networkGeneration,
+            selectionVersion: (autoRelay && isRelayOnlyActive) ? selectionVersion : nil
+        )
+    }
+
+    /// 取消在途静默核验与退避重试任务，并推进 `verifyEpoch` 使旧回调失效。
+    /// - Parameter resetRetry: 为 true 时清零失败封顶与锁等待计数及 `silentVerifyExhausted`。
+    private func cancelSilentVerification(resetRetry: Bool = false) {
+        verifyEpoch += 1
+        silentVerifyTask?.cancel()
+        silentVerifyTask = nil
+        silentVerifyRetryTask?.cancel()
+        silentVerifyRetryTask = nil
+        inFlightVerifyKey = nil
+        if silentVerifying { silentVerifying = false }
+        if silentVerifyScheduled { silentVerifyScheduled = false }
+
+        if resetRetry {
+            silentVerifyFailCount = 0
+            silentVerifyLockWaitCount = 0
+            if silentVerifyExhausted { silentVerifyExhausted = false }
+        }
+    }
+
+    /// 根据链路状态与已核验代次键决定是否发起一次非阻塞静默出口核验。
+    private func reconcileSilentVerification() {
+        let ready = running
+            && stateKnown
+            && !recoveryNeeded
+            && supportsNetworkRecovery
+            && !busy
+            && linkState == "ready"
+            && tunHealthy
+            && !configGeneration.isEmpty
+            && (!isRunningAutoRelay || autoRelayHealthy)
+        guard ready else {
+            let lostSession = !running || !supportsNetworkRecovery
+            // 仅 busy 暂停时保留失败计数；链路、TUN 或自动中转离开就绪态后，下次恢复重新获得完整核验机会。
+            let linkUnhealthy = linkState != "ready" || !tunHealthy || (isRunningAutoRelay && !autoRelayHealthy)
+            cancelSilentVerification(resetRetry: lostSession || linkUnhealthy)
+            if lostSession {
+                verifiedKey = nil
+            }
             return
         }
 
-        let incomingGen = reply["auto_generation"] as? String ?? ""
-        if !capturedGen.isEmpty && !incomingGen.isEmpty && incomingGen != capturedGen {
-            stopAutoStatusPolling()
-            load(verify: false)
+        let targetKey = currentTargetVerifyKey()
+        if (!exitIP.isEmpty && verifiedKey == targetKey)
+            || inFlightVerifyKey == targetKey
+            || silentVerifyExhausted {
             return
         }
 
-        let incomingState = reply["auto_relay_state"] as? String ?? "unknown"
-        let previousState = autoRelayState
-        updateAutoVersion(reply)
-        updateAutoRelayState(incomingState)
+        // 代次变化时取消旧版本的在途或等待重试任务，避免过期结果覆盖新链路。
+        if inFlightVerifyKey != nil && inFlightVerifyKey != targetKey {
+            cancelSilentVerification(resetRetry: true)
+        }
 
-        let exposed = ["ready", "degraded"].contains(incomingState)
-        activeAutoRelayName = exposed ? (reply["active_relay"] as? String ?? "") : ""
-        activeSubscriptionUID = exposed ? (reply["active_subscription_uid"] as? String ?? "") : ""
-        activeFallback = exposed ? (reply["active_fallback"] as? Bool ?? false) : false
-        activeRelayDelayMs = exposed ? (reply["active_relay_delay_ms"] as? Int) : nil
-        // 先清空旧名称再解析新 UID，避免新来源未命中缓存时回退沿用上一个订阅名。
-        activeSubscriptionName = ""
-        activeSubscriptionName = exposed ? resolvedActiveSubscription.name : ""
+        guard silentVerifyRetryTask == nil else {
+            return
+        }
 
-        if !exposed && previousState != incomingState && isRelayOnlyActive && !exitIP.isEmpty {
-            clearExitVerification()
+        runSilentVerify(for: targetKey)
+    }
+
+    /// 启动后台 `silent_verify` 子进程并在返回后校验取消标记、前台锁与代次。
+    /// - Parameter targetKey: 本次核验绑定的链路版本键。
+    private func runSilentVerify(for targetKey: VerifiedExitKey) {
+        let capturedVerifyEpoch = verifyEpoch
+        silentVerifyTask?.cancel()
+        inFlightVerifyKey = targetKey
+        if !silentVerifying { silentVerifying = true }
+
+        silentVerifyTask = Task { [weak self] in
+            let reply = await backendReply(["op": "silent_verify"])
+            guard let self else { return }
+
+            // 先校验取消标记与核验代次，防止晚退出的旧任务清掉新一轮任务的状态。
+            guard !Task.isCancelled, self.verifyEpoch == capturedVerifyEpoch else {
+                return
+            }
+
+            if self.inFlightVerifyKey == targetKey {
+                self.silentVerifyTask = nil
+                self.inFlightVerifyKey = nil
+                if self.silentVerifying { self.silentVerifying = false }
+            }
+
+            guard !self.busy,
+                  self.running,
+                  self.stateKnown else {
+                return
+            }
+
+            guard reply["ok"] as? Bool == true,
+                  let status = reply["status"] as? String else {
+                if reply["ok"] as? Bool != true,
+                   let err = reply["error"] as? String,
+                   err.contains("正在进行") {
+                    self.scheduleSilentVerifyLockRetry()
+                    return
+                }
+
+                self.silentVerifyLockWaitCount = 0
+                self.handleSilentVerifyFailure()
+                return
+            }
+
+            if status == "cancelled" {
+                // 未被本端主动取消时，cancelled 来自非网络操作短暂占用 operation.lock，按锁等待上限重试。
+                self.scheduleSilentVerifyLockRetry()
+                return
+            }
+
+            if status == "not_ready" {
+                let reportedLinkState = reply["link_state"] as? String ?? ""
+                if !reportedLinkState.isEmpty && reportedLinkState == self.linkState {
+                    // 先挂有限次短退避挡住同快照紧循环，再拉齐 XPC 快照以跟进 auto_relay_state 或 tun_healthy 变化。
+                    self.scheduleSilentVerifyLockRetry()
+                    await self.syncLinkStatusOnce()
+                    return
+                }
+
+                self.silentVerifyLockWaitCount = 0
+                if reportedLinkState.isEmpty {
+                    // 后端读取服务快照失败时走退避封顶，避免立即重调形成空转循环。
+                    self.handleSilentVerifyFailure()
+                    return
+                }
+
+                // 后端观测到链路状态变化，主动拉齐最新快照以跟进离线或恢复态。
+                await self.syncLinkStatusOnce()
+                return
+            }
+
+            self.silentVerifyLockWaitCount = 0
+            switch status {
+            case "ok":
+                guard let ip = reply["ip"] as? String, !ip.isEmpty else {
+                    self.handleSilentVerifyFailure()
+                    return
+                }
+
+                self.applySilentVerifySuccess(reply, ip: ip)
+            case "stale":
+                let synced = await self.syncLinkStatusOnce()
+                if !synced && !self.busy {
+                    self.handleSilentVerifyFailure()
+                }
+            case "failed":
+                self.handleSilentVerifyFailure()
+            default:
+                return
+            }
+        }
+    }
+
+    /// 将有效的 `silent_verify` 结果写入展示态，并复用同 IP 的归属地缓存。
+    /// - Parameters:
+    ///   - reply: 后端返回的 `silent_verify` 成功字典。
+    ///   - ip: 实测公网出口 IP。
+    private func applySilentVerifySuccess(_ reply: [String: Any], ip: String) {
+        let replyConfigGen = reply["config_generation"] as? String ?? configGeneration
+        let replyNetGen = reply["network_generation"] as? Int ?? networkGeneration
+        let replySelection = reply["selection_version"] as? Int ?? selectionVersion
+
+        let configStale = !configGeneration.isEmpty && !replyConfigGen.isEmpty && replyConfigGen != configGeneration
+        if configStale || replyNetGen < networkGeneration {
+            Task { [weak self] in
+                await self?.syncLinkStatusOnce()
+            }
+            return
+        }
+
+        let previousNetGen = networkGeneration
+        if !replyConfigGen.isEmpty && configGeneration != replyConfigGen { configGeneration = replyConfigGen }
+        networkGeneration = replyNetGen
+        if autoRelay && (replyNetGen > previousNetGen || replySelection >= selectionVersion) {
+            if selectionVersion != replySelection { selectionVersion = replySelection }
+        }
+        if let value = reply["link_state"] as? String, linkState != value { linkState = value }
+        if let value = reply["tun_healthy"] as? Bool {
+            if tunHealthy != value { tunHealthy = value }
+            if tun != value { tun = value }
+        }
+        if autoRelay {
+            if let value = reply["auto_relay_state"] as? String { updateAutoRelayState(value) }
+            if let value = reply["active_relay"] as? String, activeAutoRelayName != value { activeAutoRelayName = value }
+            if let value = reply["active_subscription_uid"] as? String, activeSubscriptionUID != value { activeSubscriptionUID = value }
+            if let value = reply["active_subscription"] as? String, activeSubscriptionName != value { activeSubscriptionName = value }
+            if let value = reply["active_fallback"] as? Bool, activeFallback != value { activeFallback = value }
+            if reply.keys.contains("active_relay_delay_ms") {
+                let nextDelay = reply["active_relay_delay_ms"] as? Int
+                if activeRelayDelayMs != nextDelay { activeRelayDelayMs = nextDelay }
+            }
+        }
+
+        let verifiedSelection: Int? = (autoRelay && isRelayOnlyActive) ? replySelection : nil
+        verifiedKey = VerifiedExitKey(configGen: replyConfigGen, netGen: replyNetGen, selectionVersion: verifiedSelection)
+        exitIP = ip
+        verifiedAt = Date()
+        if !relayChangedNotice.isEmpty { relayChangedNotice = "" }
+        if !autoUnavailableBanner.isEmpty { autoUnavailableBanner = "" }
+        unavailableNoticeKey = ""
+        silentVerifyFailCount = 0
+        silentVerifyLockWaitCount = 0
+        if silentVerifyExhausted { silentVerifyExhausted = false }
+        if error { error = false }
+        if messageIsLinkError {
+            setMessage("")
+        }
+        if linkState == "ready" && tunHealthy && !serviceError.isEmpty { serviceError = "" }
+
+        resolveExitLocation(for: ip)
+    }
+
+    /// 优先复用同 IP 的 `ok` 归属地缓存，否则发起独立查询并清理过期缓存。
+    /// - Parameter ip: 已实测的公网出口 IP。
+    private func resolveExitLocation(for ip: String) {
+        if let cached = lastKnownExitLocation, cached.ip == ip, cached.status == "ok" {
+            locationTask?.cancel()
+            locationTask = nil
+            loadingExitLocation = false
+            exitLocation = cached
+            return
+        }
+
+        if lastKnownExitLocation?.ip != ip {
+            lastKnownExitLocation = nil
+        }
+        loadExitLocation(for: ip)
+    }
+
+    /// 后台锁短暂竞争或服务瞬时未就绪时，做有上限的 2 秒重试且不扣减失败次数。
+    private func scheduleSilentVerifyLockRetry() {
+        guard linkState == "ready", tunHealthy, (!isRunningAutoRelay || autoRelayHealthy) else {
+            return
+        }
+
+        silentVerifyLockWaitCount += 1
+        guard silentVerifyLockWaitCount <= 5 else {
+            silentVerifyLockWaitCount = 0
+            handleSilentVerifyFailure()
+            return
+        }
+
+        scheduleSilentVerifyRetry(after: 2)
+    }
+
+    /// 链路仍就绪但静默核验失败时，按 15s/30s/60s 退避重试，超过 3 次后封顶为待验证态。
+    private func handleSilentVerifyFailure() {
+        guard linkState == "ready", tunHealthy, (!isRunningAutoRelay || autoRelayHealthy) else {
+            return
+        }
+
+        silentVerifyFailCount += 1
+        let delays: [UInt64] = [15, 30, 60]
+        guard silentVerifyFailCount <= delays.count else {
+            silentVerifyExhausted = true
+            return
+        }
+
+        scheduleSilentVerifyRetry(after: delays[silentVerifyFailCount - 1])
+    }
+
+    /// 在当前 `verifyEpoch` 内延迟重新协调静默核验，并在等待窗口内保持恢复态展示。
+    /// - Parameter seconds: 延迟等待的秒数。
+    private func scheduleSilentVerifyRetry(after seconds: UInt64) {
+        let capturedVerifyEpoch = verifyEpoch
+        silentVerifyRetryTask?.cancel()
+        if !silentVerifyScheduled { silentVerifyScheduled = true }
+
+        silentVerifyRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled, let self else {
+                return
+            }
+
+            self.silentVerifyRetryTask = nil
+            if self.silentVerifyScheduled { self.silentVerifyScheduled = false }
+            guard self.verifyEpoch == capturedVerifyEpoch else {
+                return
+            }
+
+            self.reconcileSilentVerification()
         }
     }
 
     /// 在确认停止或切回手动模式时清理上一条自动线路的摘要和版本。
-    private func resetRunningAutoSummary() {
-        autoRelayState = "inactive"
-        activeAutoRelayName = ""
-        activeSubscriptionUID = ""
-        activeSubscriptionName = ""
-        activeFallback = false
-        activeRelayDelayMs = nil
-        activeAutoSubscriptions = [:]
+    /// - Parameters:
+    ///   - preserveUnavailableBanner: 为 true 时保留切自动失败后展示的不可用横幅。
+    ///   - preserveNetworkGeneration: 为 true 时保留手动模式在新能力下跟踪的 `networkGeneration`。
+    private func resetRunningAutoSummary(preserveUnavailableBanner: Bool = false, preserveNetworkGeneration: Bool = false) {
+        if autoRelayState != "inactive" { autoRelayState = "inactive" }
+        if !activeAutoRelayName.isEmpty { activeAutoRelayName = "" }
+        if !activeSubscriptionUID.isEmpty { activeSubscriptionUID = "" }
+        if !activeSubscriptionName.isEmpty { activeSubscriptionName = "" }
+        if activeFallback { activeFallback = false }
+        if activeRelayDelayMs != nil { activeRelayDelayMs = nil }
+        if !activeAutoSubscriptions.isEmpty { activeAutoSubscriptions = [:] }
 
-        autoGeneration = ""
-        networkGeneration = 0
-        selectionVersion = 0
-        relayChangedNotice = ""
-        autoUnavailableBanner = ""
-        unavailableNoticeKey = ""
+        if !autoGeneration.isEmpty { autoGeneration = "" }
+        if !preserveNetworkGeneration {
+            networkGeneration = 0
+        }
+        if selectionVersion != 0 { selectionVersion = 0 }
+        if !relayChangedNotice.isEmpty { relayChangedNotice = "" }
+        if !preserveUnavailableBanner {
+            if !autoUnavailableBanner.isEmpty { autoUnavailableBanner = "" }
+            unavailableNoticeKey = ""
+        }
     }
 
     /// 打开应用或改选出口时预先完成内核校验，使首次「开始连接」命中校验缓存；不占用操作锁。
@@ -997,6 +1767,8 @@ struct ExitLocation: Decodable {
         prewarmTask = Task { _ = await backendReply(request) }
     }
 
+    /// 查询出口 IP 归属地，成功且状态为 `ok` 时同步写入 `lastKnownExitLocation`。
+    /// - Parameter ip: 已实测的公网出口 IP。
     private func loadExitLocation(for ip: String) {
         locationTask?.cancel()
         let requestID = UUID()
@@ -1011,6 +1783,9 @@ struct ExitLocation: Decodable {
             if result["ok"] as? Bool == true,
                let value: ExitLocation = decode(result["location"]), value.ip == ip {
                 exitLocation = value
+                if value.status == "ok" {
+                    lastKnownExitLocation = value
+                }
             }
             loadingExitLocation = false
             locationTask = nil
@@ -1019,12 +1794,18 @@ struct ExitLocation: Decodable {
 
     var currentUsage: SubscriptionUsage? { subscriptions.first { $0.uid == subscriptionUID }?.usage }
 
+    /// 刷新当前订阅的到期时间与已用流量，结束后恢复链路状态轮询与静默核验调度。
     func refreshSubscriptionUsage() {
-        guard !busy, !subscriptionUID.isEmpty else { return }
+        guard !busy, !subscriptionUID.isEmpty else {
+            return
+        }
+
         let uid = subscriptionUID
+        stopAutoStatusPolling()
         busy = true
         usageMessage = ""
         activity = "正在读取订阅到期时间与流量…"
+
         Task {
             let result = await backendReply(["op": "refresh_subscription_usage", "uid": uid])
             if result["ok"] as? Bool == true, let values: [Subscription] = decode(result["subscriptions"]) {
@@ -1033,7 +1814,12 @@ struct ExitLocation: Decodable {
             } else {
                 usageMessage = result["error"] as? String ?? "用量获取失败，保留上次数据。"
             }
+
             busy = false
+            // 刷新期间置 busy=true 可能拦截到站的静默核验结果或 Darwin 唤醒，结束后补做一次协调与补拉。
+            reconcileAutoStatusPolling()
+            reconcileSilentVerification()
+            flushPendingLinkStatusSync()
         }
     }
 
@@ -1074,10 +1860,24 @@ struct ExitLocation: Decodable {
             configuredPort = proxy["port"] as? Int ?? 0
         }
 
+        // 能力与链路代次字段仅在回包存在对应键时更新，避免 save/verify 等局部回复误清状态。
+        if let caps = result["capabilities"] as? [String] {
+            let nextSupport = caps.contains(networkRecoveryCapability)
+            if supportsNetworkRecovery != nextSupport { supportsNetworkRecovery = nextSupport }
+        }
+        let previousConfigGen = configGeneration
+        let previousNetworkGen = networkGeneration
+
         // 自动模式字段仅在回包存在对应键时更新，避免 verify/save 等局部响应把自动状态覆盖为 false。
         if let value = result["auto_relay"] as? Bool { autoRelay = value }
 
         let canApplyVerifySummary = op != "verify" || !isRunningAutoRelay || acceptsVerifyAutoResult(result)
+        if canApplyVerifySummary {
+            if let value = result["config_generation"] as? String, configGeneration != value { configGeneration = value }
+            if let value = result["link_state"] as? String, linkState != value { linkState = value }
+            if let value = result["tun_healthy"] as? Bool, tunHealthy != value { tunHealthy = value }
+        }
+
         if op == "verify" {
             // verify 期间心跳已停，若代次一致且版本未倒退，直接同步实测对应的最新版本号与活动线路。
             if isRunningAutoRelay && canApplyVerifySummary,
@@ -1085,9 +1885,18 @@ struct ExitLocation: Decodable {
                let selection = result["selection_version"] as? Int {
                 networkGeneration = network
                 selectionVersion = selection
+            } else if !isRunningAutoRelay && supportsNetworkRecovery,
+                      let network = result["network_generation"] as? Int {
+                networkGeneration = network
             }
-        } else {
+        } else if autoRelay {
             updateAutoVersion(result)
+        } else if supportsNetworkRecovery, let network = result["network_generation"] as? Int {
+            if !previousConfigGen.isEmpty && (configGeneration != previousConfigGen || network != previousNetworkGen) {
+                clearExitVerification(preserveLocationCache: configGeneration == previousConfigGen)
+                cancelSilentVerification(resetRetry: true)
+            }
+            networkGeneration = network
         }
 
         if canApplyVerifySummary {
@@ -1122,23 +1931,45 @@ struct ExitLocation: Decodable {
             exitIP = ip
             verifiedAt = Date()
             relayChangedNotice = ""
-            loadExitLocation(for: ip)
+            if supportsNetworkRecovery && !configGeneration.isEmpty {
+                verifiedKey = currentTargetVerifyKey()
+                silentVerifyFailCount = 0
+                silentVerifyLockWaitCount = 0
+                if silentVerifyExhausted { silentVerifyExhausted = false }
+            }
+            resolveExitLocation(for: ip)
             if result["deferred_checks_pending"] as? Bool == true { runDeferredChecks(for: ip) }
         }
 
         if !running || !stateKnown {
             clearExitVerification()
+            pendingLinkStatusSync = false
+            cancelSilentVerification(resetRetry: true)
+            verifiedKey = nil
             if !running && stateKnown {
+                if !configGeneration.isEmpty { configGeneration = "" }
+                if linkState != "inactive" { linkState = "inactive" }
+                if tunHealthy { tunHealthy = false }
                 resetRunningAutoSummary()
             }
         } else if !autoRelay {
-            resetRunningAutoSummary()
+            // verify 仅复测已回滚的手动线路，不能清掉切自动失败留下的顶部横幅；新能力下需保留手动网络代次。
+            resetRunningAutoSummary(
+                preserveUnavailableBanner: op == "verify",
+                preserveNetworkGeneration: supportsNetworkRecovery
+            )
         }
 
         if isRunningAutoRelay {
             stopManualLatencyTasks()
-        } else if manualLatencyAllowed && !nodes.isEmpty && nodes.contains(where: { nodeDelays[$0] == nil }) {
-            requestBackgroundLatency()
+            stopLatencySchedule()
+        } else if backgroundLatencyAllowed {
+            startLatencySchedule()
+            if !nodes.isEmpty && nodes.contains(where: { nodeDelays[$0] == nil }) {
+                requestBackgroundLatency()
+            }
+        } else {
+            stopLatencySchedule()
         }
     }
 
@@ -1264,17 +2095,18 @@ struct PressableStyle: ButtonStyle {
     }
 }
 
+/// 连接状态圆点：已验证时叠加静态光晕。
 struct PulseDot: View {
     var color: Color
     var animate: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var expanded = false
+
     var body: some View {
         Circle().fill(color).frame(width: 7, height: 7)
-            .background(Circle().fill(color.opacity(expanded ? 0 : 0.45)).scaleEffect(expanded ? 2.8 : 1))
-            .onAppear {
-                guard animate && !reduceMotion else { return }
-                withAnimation(.easeOut(duration: 2).repeatForever(autoreverses: false)) { expanded = true }
+            .background {
+                // 使用静态光晕代替 repeatForever 动画，避免每帧触发 NSHostingView 全树重绘。
+                if animate {
+                    Circle().fill(color.opacity(0.24)).frame(width: 15, height: 15)
+                }
             }
     }
 }
@@ -1669,7 +2501,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 26) {
                     header
                     if !model.serviceReady { serviceNotice }
-                    if model.recoveryNeeded || !model.serviceError.isEmpty { recoveryNotice }
+                    if !model.serviceVersionMismatch && (model.recoveryNeeded || !model.serviceError.isEmpty) { recoveryNotice }
                     if !model.autoUnavailableBanner.isEmpty { autoUnavailableNotice }
                     hero
                     exitSettings
@@ -1927,9 +2759,13 @@ struct ContentView: View {
     }
 
     private var serviceNotice: some View {
-        notice(icon: "lock.shield", title: model.serviceLabel,
-               detail: ["安装时需要输入一次管理员密码；订阅和静态 IP 可以先离线管理。"],
-               action: "安装网络服务") { model.registerService() }
+        let detail = model.serviceVersionMismatch
+            ? "检测到旧版本网络服务；点击后会自动停止旧服务、清理旧应用副本与运行态，并保留你的订阅、静态 IP 与设置。"
+            : "安装时需要输入一次管理员密码；订阅和静态 IP 可以先离线管理。"
+        let action = model.serviceVersionMismatch ? "更新网络服务" : "安装网络服务"
+        return notice(icon: "lock.shield", title: model.serviceLabel, detail: [detail], action: action) {
+            model.registerService()
+        }
     }
 
     private var recoveryNotice: some View {
@@ -1946,8 +2782,58 @@ struct ContentView: View {
                action: "知道了") { model.autoUnavailableBanner = "" }
     }
 
+    private enum HeroRecoveryPhase {
+        case offline
+        case recovering
+        case waiting
+        case tunConflict
+        case exhausted
+    }
+
+    /// 统一判定 Hero 区域的网络恢复展示阶段，避免徽章、主标题与说明重复分支。
+    private var heroRecoveryPhase: HeroRecoveryPhase? {
+        guard model.supportsNetworkRecovery, model.running, model.stateKnown else {
+            return nil
+        }
+
+        switch model.linkState {
+        case "offline": return .offline
+        case "recovering": return .recovering
+        case "waiting": return .waiting
+        case "tun_conflict": return .tunConflict
+        default: break
+        }
+
+        if model.linkState == "ready" && (!model.isRunningAutoRelay || model.autoRelayHealthy) {
+            // 静默核验执行中与退避等待窗口均归为恢复中，避免重试间隙闪退为待验证。
+            if model.silentVerifying || model.silentVerifyScheduled {
+                return .recovering
+            }
+
+            if model.silentVerifyExhausted && !model.checking {
+                return .exhausted
+            }
+        }
+
+        return nil
+    }
+
     private var statusBadge: (String, Color, Color, Color) {
         if !model.stateKnown { return ("状态未知", Palette.warningSoft, Palette.warning, Palette.warning) }
+        if let phase = heroRecoveryPhase {
+            switch phase {
+            case .offline:
+                return ("等待网络", Palette.warningSoft, Palette.warning, Palette.warning)
+            case .recovering:
+                return ("恢复中", Palette.warningSoft, Palette.warning, Palette.warning)
+            case .waiting:
+                return ("等待通网", Palette.warningSoft, Palette.warning, Palette.warning)
+            case .tunConflict:
+                return ("路由冲突", Palette.dangerSoft, Palette.danger, Palette.danger)
+            case .exhausted:
+                return ("待验证", Palette.warningSoft, Palette.warning, Palette.warning)
+            }
+        }
         if model.isRunningAutoRelay {
             switch model.autoRelayState {
             case "probing": return ("探测中", Palette.warningSoft, Palette.warning, Palette.warning)
@@ -1962,12 +2848,22 @@ struct ContentView: View {
     }
 
     private func heroTitleText(showVerifiedIP: Bool) -> String {
-        if showVerifiedIP {
-            return model.exitIP
-        }
-
         if !model.stateKnown {
             return "状态待确认"
+        }
+
+        if let phase = heroRecoveryPhase {
+            switch phase {
+            case .offline: return "等待网络恢复"
+            case .recovering: return "正在自动恢复"
+            case .waiting: return "等待网络通畅"
+            case .tunConflict: return "TUN 路由未生效"
+            case .exhausted: return "出口暂未确认"
+            }
+        }
+
+        if showVerifiedIP {
+            return model.exitIP
         }
 
         if model.isRunningAutoRelay {
@@ -1991,7 +2887,7 @@ struct ContentView: View {
             HStack(alignment: .bottom, spacing: 20) {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 8) {
-                        PulseDot(color: badge.3, animate: model.connectionVerified).id(model.connectionVerified)
+                        PulseDot(color: badge.3, animate: model.connectionVerified)
                         Text(badge.0).font(.system(size: 12, weight: .semibold))
                     }.foregroundStyle(badge.2).padding(.horizontal, 11).frame(height: 26)
                         .background(badge.1, in: Capsule())
@@ -1999,7 +2895,7 @@ struct ContentView: View {
                         HStack(spacing: 8) {
                             Text(model.isRunningAutoRelay && model.isRelayOnlyActive ? "上次实测公网出口" : "当前公网出口")
                                 .font(.system(size: 13)).foregroundStyle(Palette.text3)
-                            if model.checking { ProgressView().controlSize(.mini) }
+                            if model.checking || model.silentVerifying { ProgressView().controlSize(.mini) }
                         }
                         HStack(spacing: 10) {
                             Text(titleText)
@@ -2053,7 +2949,24 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var heroDetail: some View {
-        if model.hasVerifiedCurrentExit {
+        if let phase = heroRecoveryPhase {
+            switch phase {
+            case .offline:
+                Text(model.isRelayOnlyActive
+                     ? "无可用物理网络，连网后将自动恢复"
+                     : "无可用物理网络，连网后将自动恢复（静态 IP 保持不变）")
+                    .font(.system(size: 13)).foregroundStyle(Palette.text2)
+            case .recovering:
+                Text("网络已切换，正在自动连接并核验出口…").font(.system(size: 13)).foregroundStyle(Palette.text2)
+            case .waiting:
+                Text("当前网络暂不可通（如等待认证），通网后自动恢复").font(.system(size: 13)).foregroundStyle(Palette.warning)
+            case .tunConflict:
+                Text(model.serviceError.isEmpty ? "内核运行中，但整机 TUN 路由未生效；请停止后检查其他 VPN。" : model.serviceError)
+                    .font(.system(size: 13)).foregroundStyle(Palette.danger)
+            case .exhausted:
+                Text("自动检测未通过，可点击「重新检测」重试").font(.system(size: 13)).foregroundStyle(Palette.warning)
+            }
+        } else if model.hasVerifiedCurrentExit {
             HStack(spacing: 6) {
                 Image(systemName: "mappin.and.ellipse").foregroundStyle(Palette.accent)
                 Text(model.loadingExitLocation ? "正在查询地点…" : (model.exitLocation?.label ?? "地点暂不可用"))
@@ -2080,8 +2993,13 @@ struct ContentView: View {
             }
         } else if !model.relayChangedNotice.isEmpty {
             Text(model.relayChangedNotice).font(.system(size: 13)).foregroundStyle(Palette.warning)
+        } else if model.checking {
+            Text("正在通过当前线路检测…").font(.system(size: 13)).foregroundStyle(Palette.text2)
+        } else if !model.serviceReady {
+            Text(model.serviceVersionMismatch ? "检测到旧版本网络服务，请先点击上方「更新网络服务」" : "请先安装配套网络服务")
+                .font(.system(size: 13)).foregroundStyle(Palette.text2)
         } else {
-            Text(model.checking ? "正在通过当前线路检测…" : (!model.stateKnown ? "无法确认连接状态，请刷新或停止连接" : (model.running ? "检测后显示实际公网出口" : "选择订阅与中转节点（静态 IP 可选），然后开始连接")))
+            Text(!model.stateKnown ? "无法确认连接状态，请刷新或停止连接" : (model.running ? "检测后显示实际公网出口" : "选择订阅与中转节点（静态 IP 可选），然后开始连接"))
                 .font(.system(size: 13)).foregroundStyle(Palette.text2)
         }
     }
@@ -2210,7 +3128,11 @@ struct ContentView: View {
                     .buttonStyle(PanelButtonStyle(kind: .secondary, height: 40)).disabled(!testable || model.relay.isEmpty || isAutoSelected)
                 Button { model.testNodeLatencies() } label: { Label("测全部节点", systemImage: "arrow.clockwise") }
                     .buttonStyle(PanelButtonStyle(kind: .tinted, height: 40)).disabled(!testable)
-                    .help(model.manualLatencyAllowed ? "测速全部节点；应用打开期间每 10 分钟也会自动测速。" : "自动选择模式下由服务按需探测，手动测速已暂停。")
+                    .help(model.manualLatencyAllowed
+                          ? "测速全部节点；应用打开期间每 10 分钟也会自动测速。"
+                          : (model.isRunningAutoRelay || (!model.running && model.isDraftAutoRelay)
+                             ? "自动选择模式下由服务按需探测，手动测速已暂停。"
+                             : "等待网络恢复就绪后可测速。"))
             }
         }
     }
@@ -2244,6 +3166,17 @@ struct ContentView: View {
             return Model.autoRelayDisplayTitle
         }
 
+        if model.supportsNetworkRecovery {
+            // 物理离线或认证页等待期间展示温和等待文案，避免与上方 Hero 恢复态语义冲突。
+            if model.linkState == "offline" {
+                return "等待物理网络恢复"
+            }
+
+            if model.linkState == "waiting" {
+                return "等待当前网络通畅"
+            }
+        }
+
         switch model.autoRelayState {
         case "probing":
             return "正在按需探测中转节点"
@@ -2269,6 +3202,12 @@ struct ContentView: View {
                 .foregroundStyle(Palette.text3)
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .background(Palette.chip, in: Capsule()).fixedSize()
+        } else if model.supportsNetworkRecovery && ["offline", "waiting"].contains(model.linkState) {
+            Text(model.linkState == "offline" ? "等待网络" : "等待通网")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Palette.warning)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(Palette.warningSoft, in: Capsule()).fixedSize()
         } else {
             switch model.autoRelayState {
             case "ready":
@@ -2823,9 +3762,9 @@ struct ManagerApp: App {
                     Button("停止连接并退出") {
                         model.call(["op": "stop"]) { ok in
                             if ok && model.stateKnown && !model.running { NSApplication.shared.terminate(nil) }
-                            else if ok { model.error = true; model.message = "尚未确认连接已经停止，管理器保持打开。请刷新后再试。" }
+                            else if ok { model.error = true; model.setMessage("尚未确认连接已经停止，管理器保持打开。请刷新后再试。") }
                         }
-                    }.disabled(model.busy)
+                    }.disabled(model.busy || !model.serviceReady)
                     Button(model.shouldOfferStop ? "退出管理器（不停止连接）" : "退出管理器") { NSApplication.shared.terminate(nil) }
                         .keyboardShortcut("q").disabled(model.busy)
                 }

@@ -1,6 +1,99 @@
 import Foundation
 import Darwin
-import Network
+import notify
+import SystemConfiguration
+
+/// 排除虚拟/非物理接口与无效地址后的物理 IPv4 网络快照。
+struct PhysicalNetworkSnapshot: Equatable {
+    let hasPhysicalIPv4: Bool
+    let fingerprint: String
+}
+
+/// 触发物理网络环境变更处理的原因。
+enum EnvironmentChangeReason {
+    case physicalChange
+    case wake
+}
+
+private let ignoredPhysicalInterfacePrefixes = [
+    "utun", "lo", "awdl", "llw", "anpi", "ap", "gif", "stf", "ipsec", "bridge", "XHC"
+]
+
+/// 判断接口名是否属于应排除的虚拟或非物理接口。
+/// - Parameter name: 系统接口名称（如 `en0`、`utun78`）。
+/// - Returns: 命中虚拟或非物理接口前缀时为 true。
+func isIgnoredPhysicalInterface(_ name: String) -> Bool {
+    ignoredPhysicalInterfacePrefixes.contains { name.hasPrefix($0) }
+}
+
+/// 判断 IPv4 字符串是否为可用于真实出网的物理地址。
+/// - Parameter ip: 点分十进制 IPv4 字符串。
+/// - Returns: 合法且不属于 `0.0.0.0`、`127.0.0.0/8` 或 `169.254.0.0/16` 时为 true。
+func isUsablePhysicalIPv4(_ ip: String) -> Bool {
+    var addr = in_addr()
+    let parsed = ip.withCString { inet_pton(AF_INET, $0, &addr) }
+    guard parsed == 1 else {
+        return false
+    }
+
+    // inet_pton 产出网络字节序（大端），按大端解析为主机字节序无符号整数后再提取首两字节判断网段。
+    let value = UInt32(bigEndian: addr.s_addr)
+    let firstOctet = (value >> 24) & 0xFF
+    let secondOctet = (value >> 16) & 0xFF
+    return value != 0 && firstOctet != 127 && !(firstOctet == 169 && secondOctet == 254)
+}
+
+/// 解析 `SCDynamicStore` 的全局与接口 IPv4 字典，生成稳定可比对的物理网络快照。
+/// - Parameters:
+///   - globalIPv4: `State:/Network/Global/IPv4` 字典，可为空。
+///   - interfaceIPv4Map: 以接口名为键的 `State:/Network/Interface/<name>/IPv4` 字典集合。
+/// - Returns: 过滤虚拟接口与无效地址后的物理网络快照；无有效物理地址时标记离线。
+func parsePhysicalNetworkSnapshot(
+    globalIPv4: [String: Any]?,
+    interfaceIPv4Map: [String: [String: Any]]
+) -> PhysicalNetworkSnapshot {
+    var validInterfaces: [String: [String]] = [:]
+
+    for (name, dict) in interfaceIPv4Map {
+        if isIgnoredPhysicalInterface(name) {
+            continue
+        }
+
+        let addresses = dict["Addresses"] as? [String] ?? []
+        let usable = Array(Set(addresses.filter(isUsablePhysicalIPv4))).sorted()
+        if usable.isEmpty {
+            continue
+        }
+
+        validInterfaces[name] = usable
+    }
+
+    if validInterfaces.isEmpty {
+        return PhysicalNetworkSnapshot(hasPhysicalIPv4: false, fingerprint: "offline")
+    }
+
+    let sortedNames = validInterfaces.keys.sorted()
+    let rawPrimary = (globalIPv4?["PrimaryInterface"] as? String ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawRouter = (globalIPv4?["Router"] as? String ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    // 主接口缺失、命中虚拟前缀或无有效物理地址时回退到排序首项，并清空路由避免残留虚拟/旧接口路由。
+    let useGlobalPrimary = !rawPrimary.isEmpty
+        && !isIgnoredPhysicalInterface(rawPrimary)
+        && validInterfaces[rawPrimary] != nil
+    let primary = useGlobalPrimary ? rawPrimary : sortedNames[0]
+    let router = useGlobalPrimary ? rawRouter : ""
+
+    let sortedPairs = sortedNames.map { name in
+        "\(name)=\(validInterfaces[name, default: []].joined(separator: "+"))"
+    }.joined(separator: ",")
+
+    return PhysicalNetworkSnapshot(
+        hasPhysicalIPv4: true,
+        fingerprint: "\(primary)|\(router)|\(sortedPairs)"
+    )
+}
 
 private final class DelayProbeResults {
     private let lock = NSLock()
@@ -32,6 +125,16 @@ private enum PoolSearchResult {
     case incompleteUnknown
 }
 
+/// 统一物理链路恢复状态，与规格 4.1 协议枚举一致。
+enum LinkState: String {
+    case inactive
+    case offline
+    case recovering
+    case waiting
+    case ready
+    case tunConflict = "tun_conflict"
+}
+
 /// 锁保护的只读内存摘要，供 `auto_relay_status` 无阻塞快速返回。
 private struct AutoRelaySnapshot {
     var running = false
@@ -42,10 +145,14 @@ private struct AutoRelaySnapshot {
     var activeFallback = false
     var activeRelayDelayMs: Int?
     var autoGeneration = ""
+    var configGenerationID = ""
     var networkGeneration = 0
     var selectionVersion = 0
+    var linkState: LinkState = .inactive
+    var tunHealthy = false
+    var hasPhysicalIPv4 = false
 
-    /// 输出 `status` 与 `auto_relay_status` 共用的自动选点摘要字段。
+    /// 输出 `status` 与 `auto_relay_status` 共用的链路与自动选点摘要字段。
     func summaryFields() -> [String: Any] {
         let exposed = state == .ready || state == .degraded
         let delayValue: Any = exposed ? (activeRelayDelayMs.map { $0 as Any } ?? NSNull()) : NSNull()
@@ -58,8 +165,11 @@ private struct AutoRelaySnapshot {
             "active_fallback": exposed ? activeFallback : false,
             "active_relay_delay_ms": delayValue,
             "auto_generation": autoGeneration,
+            "config_generation": configGenerationID,
             "network_generation": networkGeneration,
-            "selection_version": selectionVersion
+            "selection_version": selectionVersion,
+            "link_state": linkState.rawValue,
+            "tun_healthy": tunHealthy
         ]
     }
 }
@@ -168,12 +278,26 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     private var unavailableBackupCursor = 0
     private var unavailablePrimaryFailedSet = Set<String>()
     private var unavailablePrimaryCycleFailed = false
+    private var linkState: LinkState = .inactive
+    private var tunHealthy = false
+    private var networkConfirmedOnCurrentGen = false
+    private var manualRelayName: String?
+    private var tunHealAttempts = 0
+    private var tunCheckGeneration = 0
+    private var tunBackoffStep = 0
+    private var tunBackoffTimer: DispatchSourceTimer?
+    private var manualBackoffStep = 0
+    private var manualBackoffTimer: DispatchSourceTimer?
+    private var manualProbeCooldownUntil: TimeInterval = 0
 
-    // 物理网络路径防抖与睡眠唤醒漂移检测状态。
-    private let pathMonitor = NWPathMonitor()
-    private var lastObservedPhysicalFingerprint: String?
-    private var committedPhysicalFingerprint: String?
+    // 物理网络动态存储监听、防抖与睡眠唤醒漂移检测状态。
+    private var dynamicStore: SCDynamicStore?
+    private var hasPhysicalIPv4 = false
+    private var lastObservedPhysicalSnapshot: PhysicalNetworkSnapshot?
+    private var committedPhysicalSnapshot: PhysicalNetworkSnapshot?
     private var pendingPathDebounce: DispatchWorkItem?
+    private var pendingEnvironmentReason: EnvironmentChangeReason?
+    private var offlineObservedSinceCommit = false
     private var lastTickWallDate = Date()
     private var lastTickUptime = ProcessInfo.processInfo.systemUptime
 
@@ -183,8 +307,11 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     private static let keepaliveInterval: TimeInterval = 60.0
     private static let logWarningCooldown: TimeInterval = 15.0
     private static let samePoolSwitchMarginMs = 50
-    private static let pathDebounceInterval: TimeInterval = 0.4
+    private static let offlineDebounceInterval: TimeInterval = 0.5
+    private static let onlineDebounceInterval: TimeInterval = 1.5
     private static let wakeDriftThreshold: TimeInterval = 5.0
+    private static let tunBackoffSchedule: [TimeInterval] = [5, 10, 20, 40, 60]
+    private static let manualBackoffSchedule: [TimeInterval] = [2, 5, 10, 20, 40, 60]
     private static let maxLogLineBytes = 16_384
 
     init(policy: [String: Any], requirement: String) {
@@ -193,13 +320,22 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in self?.refresh() }
         timer.resume(); self.timer = timer
-        startPathMonitoring()
+        startPhysicalNetworkMonitoring()
         // 服务重启（含重启电脑）时不会有本服务的内核在运行，遗留的时区修改一律恢复。
         queue.async {
             self.restoreTimezone()
             self.syncSnapshot()
         }
     }
+
+    deinit {
+        pendingPathDebounce?.cancel()
+        if let store = dynamicStore {
+            SCDynamicStoreSetDispatchQueue(store, nil)
+            dynamicStore = nil
+        }
+    }
+
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard connection.effectiveUserIdentifier == uid_t(policy["uid"] as? Int ?? -1) else { return false }
         connection.setCodeSigningRequirement(requirement)
@@ -311,7 +447,13 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
 
         // systemUptime 在休眠期间暂停而墙钟继续前进，漂移超 5 秒视为睡眠唤醒。
         if abs(wallDelta - uptimeDelta) > Self.wakeDriftThreshold {
-            handleEnvironmentChange()
+            pathMonitorQueue.async { [weak self] in
+                guard let self, self.dynamicStore != nil else { return }
+                let snapshot = self.readPhysicalNetworkSnapshot()
+                self.setHasPhysicalIPv4(snapshot.hasPhysicalIPv4)
+                self.lastObservedPhysicalSnapshot = snapshot
+                self.scheduleEnvironmentChange(snapshot: snapshot, reason: .wake)
+            }
         }
     }
 
@@ -355,13 +497,44 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         }
         try? FileManager.default.removeItem(at: timezoneState)
     }
+
+    /// 采集运行态、实时默认路由冲突及链路摘要，并在其他 VPN 接管或退出时同步冲突态。
+    /// - Returns: 供 XPC 客户端与 `backend.py` 消费的服务状态字典。
     func status() -> [String: Any] {
-        let routed = child > 0 && routeInterface() == "utun78"
+        let routeIface = child > 0 ? routeInterface() : ""
+        let routed = child > 0 && routeIface == "utun78"
+        let conflict = child > 0 && isConflictingUtunInterface(routeIface)
+
+        if conflict {
+            if linkState != .tunConflict || tunHealthy {
+                cancelAllProbesAndTimers()
+                tunHealthy = false
+                linkState = .tunConflict
+                syncSnapshot()
+            }
+        } else if child > 0 && linkState == .tunConflict {
+            // 其他 VPN 已释放默认路由，重新走本网络代次的 TUN/DNS 校验与探活。
+            startTunRecoveryCheck()
+        } else if child > 0 && !routed && linkState == .ready {
+            // 同网段内默认路由掉出 utun78（如 DHCP 续租重置）且无其他 VPN 冲突时，触发 TUN 校验与自愈。
+            startTunRecoveryCheck()
+        }
+
+        let serviceError: String
+        if child > 0 && !conflict && [.offline, .recovering, .waiting].contains(linkState) {
+            // 过渡态不填 service_error，避免 known_service_status 拒绝前台切换或断开操作。
+            serviceError = ""
+        } else if child > 0 && !routed {
+            serviceError = "内核运行中，但整机 TUN 路由未生效；请停止后检查其他 VPN。"
+        } else {
+            serviceError = lastError
+        }
+
         var value: [String: Any] = [
             "running": child > 0, "tun": routed, "state_known": true, "service_status": "enabled", "mixed_port": 17896,
             "pid": Int(child), "service_pid": Int(getpid()), "timezone": timezoneOverride ?? "",
-            "capabilities": [autoRelayCapability],
-            "service_error": child > 0 && !routed ? "内核运行中，但整机 TUN 路由未生效；请停止后检查其他 VPN。" : lastError
+            "capabilities": [autoRelayCapability, networkRecoveryCapability],
+            "service_error": serviceError
         ]
         for (key, item) in currentAutoRelaySnapshot().summaryFields() {
             value[key] = item
@@ -380,93 +553,221 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         value["running"] = current.running
         value["state_known"] = true
         value["service_status"] = "enabled"
-        value["capabilities"] = [autoRelayCapability]
+        value["capabilities"] = [autoRelayCapability, networkRecoveryCapability]
         return value
     }
 
     /// 构造当前串行队列状态的只读快照（仅在 `queue` 内调用）。
-    private func currentAutoRelaySnapshot() -> AutoRelaySnapshot {
-        let isAuto = child > 0 && activePlan != nil
-        let generationID = isAuto ? "\(serviceInstanceID)-\(configGeneration)" : ""
+    /// - Parameter hasPhysicalIPv4: 调用方已持有 `snapshotLock` 时传入最新值，避免重复加锁。
+    private func currentAutoRelaySnapshot(hasPhysicalIPv4: Bool? = nil) -> AutoRelaySnapshot {
+        let isRunning = child > 0
+        let isAuto = isRunning && activePlan != nil
+        let configGenID = isRunning ? "\(serviceInstanceID)-\(configGeneration)" : ""
+        let autoGenID = isAuto ? configGenID : ""
         return AutoRelaySnapshot(
-            running: child > 0,
+            running: isRunning,
             autoRelay: isAuto,
             state: isAuto ? autoState : .inactive,
             activeRelay: selectedCandidate?.originalName ?? "",
             activeSubscriptionUID: selectedCandidate?.subscriptionUID ?? "",
             activeFallback: selectedCandidate?.isBackup ?? false,
             activeRelayDelayMs: activeDelayMs,
-            autoGeneration: generationID,
+            autoGeneration: autoGenID,
+            configGenerationID: configGenID,
             networkGeneration: networkGeneration,
-            selectionVersion: isAuto ? selectionVersion : 0
+            selectionVersion: isAuto ? selectionVersion : 0,
+            linkState: isRunning ? linkState : .inactive,
+            tunHealthy: isRunning ? tunHealthy : false,
+            hasPhysicalIPv4: hasPhysicalIPv4 ?? currentHasPhysicalIPv4()
         )
     }
 
-    /// 将串行队列内的最新状态同步到锁保护快照，供只读 XPC 心跳即时读取。
+    /// 将串行队列内的最新状态同步到锁保护快照，关键状态跳变时发送 Darwin 通知。
     private func syncSnapshot() {
-        let next = currentAutoRelaySnapshot()
         snapshotLock.lock()
+        let previous = snapshot
+        let next = currentAutoRelaySnapshot(hasPhysicalIPv4: hasPhysicalIPv4)
         snapshot = next
+        snapshotLock.unlock()
+
+        // 仅在关键元组变化且曾运行或当前运行时广播，避免空闲切网或 60 秒延迟刷新唤醒客户端。
+        let changed = previous.running != next.running
+            || previous.configGenerationID != next.configGenerationID
+            || previous.networkGeneration != next.networkGeneration
+            || previous.selectionVersion != next.selectionVersion
+            || previous.state != next.state
+            || previous.linkState != next.linkState
+            || previous.tunHealthy != next.tunHealthy
+        if changed && (previous.running || next.running) {
+            notify_post(networkStateChangedNotification)
+        }
+    }
+
+    /// 线程安全读取最新物理 IPv4 在线状态，供后台探测与退避逻辑快速门控。
+    /// - Returns: 当前物理网络快照包含可用 IPv4 地址时为 true。
+    func currentHasPhysicalIPv4() -> Bool {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return hasPhysicalIPv4
+    }
+
+    /// 线程安全更新物理 IPv4 在线状态标记，并同步写入内存快照。
+    /// - Parameter online: 最新快照是否包含可用物理 IPv4 地址。
+    private func setHasPhysicalIPv4(_ online: Bool) {
+        snapshotLock.lock()
+        hasPhysicalIPv4 = online
+        snapshot.hasPhysicalIPv4 = online
         snapshotLock.unlock()
     }
 
-    /// 监听系统物理网络接口变化，排除 utun 与回环接口防止本服务 TUN 自触发。
-    private func startPathMonitoring() {
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let fingerprint = self.physicalPathFingerprint(path)
+    /// 通过 `SCDynamicStore` 监听物理 IPv4 状态变化，并在启动时同步建立基线而不触发切网。
+    func startPhysicalNetworkMonitoring() {
+        pathMonitorQueue.sync {
+            // NetworkService 为进程级单例，生命周期覆盖整个守护进程，使用 passUnretained 不会悬垂。
+            var context = SCDynamicStoreContext(
+                version: 0,
+                info: Unmanaged.passUnretained(self).toOpaque(),
+                retain: nil,
+                release: nil,
+                copyDescription: nil
+            )
+            let callback: SCDynamicStoreCallBack = { _, _, info in
+                guard let info else { return }
+                let service = Unmanaged<NetworkService>.fromOpaque(info).takeUnretainedValue()
+                service.handleDynamicStoreUpdate()
+            }
 
-            // 首次回调只建立基线，committedPhysicalFingerprint 统一在 queue 内写入以保持单队列所有权。
-            if self.lastObservedPhysicalFingerprint == nil {
-                self.lastObservedPhysicalFingerprint = fingerprint
-                self.queue.async {
-                    if self.committedPhysicalFingerprint == nil {
-                        self.committedPhysicalFingerprint = fingerprint
-                    }
-                }
+            guard let store = SCDynamicStoreCreate(
+                nil,
+                "local.staticexit.network.monitor" as CFString,
+                callback,
+                &context
+            ) else {
+                // 系统存储创建失败时放行在线标记，避免永久阻断自动探测。
+                setHasPhysicalIPv4(true)
                 return
             }
 
-            guard fingerprint != self.lastObservedPhysicalFingerprint else {
+            let keys = ["State:/Network/Global/IPv4"] as CFArray
+            let patterns = ["State:/Network/Interface/[^/]+/IPv4"] as CFArray
+            guard SCDynamicStoreSetNotificationKeys(store, keys, patterns),
+                  SCDynamicStoreSetDispatchQueue(store, pathMonitorQueue) else {
+                setHasPhysicalIPv4(true)
                 return
             }
 
-            self.lastObservedPhysicalFingerprint = fingerprint
-            self.pendingPathDebounce?.cancel()
+            dynamicStore = store
 
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.queue.async {
-                    guard fingerprint != self.committedPhysicalFingerprint else { return }
-                    self.committedPhysicalFingerprint = fingerprint
-                    self.handleEnvironmentChange()
-                }
+            // 首次读取仅建立基线；committedPhysicalSnapshot 在 queue 内写入以保持单队列所有权。
+            let baseline = readPhysicalNetworkSnapshot()
+            lastObservedPhysicalSnapshot = baseline
+            setHasPhysicalIPv4(baseline.hasPhysicalIPv4)
+            queue.async { [weak self] in
+                guard let self, self.committedPhysicalSnapshot == nil else { return }
+                self.committedPhysicalSnapshot = baseline
             }
-            self.pendingPathDebounce = work
-            self.pathMonitorQueue.asyncAfter(deadline: .now() + Self.pathDebounceInterval, execute: work)
         }
-        pathMonitor.start(queue: pathMonitorQueue)
     }
 
-    /// 提取排除 utun* 和回环接口后的物理网络路径指纹。
-    private func physicalPathFingerprint(_ path: NWPath) -> String {
-        let interfaces = path.availableInterfaces
-            .filter { iface in
-                iface.type != .loopback && !iface.name.hasPrefix("utun") && !iface.name.hasPrefix("lo")
-            }
-            .map { "\($0.name):\($0.type)" }
-            .sorted()
-            .joined(separator: ",")
-
-        let statusText: String
-        switch path.status {
-        case .satisfied: statusText = "satisfied"
-        case .unsatisfied: statusText = "unsatisfied"
-        case .requiresConnection: statusText = "requiresConnection"
-        @unknown default: statusText = "other"
+    /// 在 `pathMonitorQueue` 上读取当前 `SCDynamicStore` 的全局与物理接口 IPv4 快照。
+    /// - Returns: 过滤虚拟接口与无效地址后的物理网络快照。
+    func readPhysicalNetworkSnapshot() -> PhysicalNetworkSnapshot {
+        guard let store = dynamicStore else {
+            return PhysicalNetworkSnapshot(hasPhysicalIPv4: false, fingerprint: "offline")
         }
 
-        return statusText + "|" + interfaces
+        let globalIPv4 = SCDynamicStoreCopyValue(
+            store,
+            "State:/Network/Global/IPv4" as CFString
+        ) as? [String: Any]
+        var interfaceIPv4Map: [String: [String: Any]] = [:]
+
+        if let keys = SCDynamicStoreCopyKeyList(
+            store,
+            "State:/Network/Interface/[^/]+/IPv4" as CFString
+        ) as? [String] {
+            for key in keys {
+                let parts = key.split(separator: "/")
+                guard parts.count == 5 else { continue }
+                let interfaceName = String(parts[3])
+                if isIgnoredPhysicalInterface(interfaceName) {
+                    continue
+                }
+
+                if let dict = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any] {
+                    interfaceIPv4Map[interfaceName] = dict
+                }
+            }
+        }
+
+        return parsePhysicalNetworkSnapshot(globalIPv4: globalIPv4, interfaceIPv4Map: interfaceIPv4Map)
+    }
+
+    /// 处理 `SCDynamicStore` 回调，刷新在线状态并按需调度双档防抖变更。
+    private func handleDynamicStoreUpdate() {
+        let snapshot = readPhysicalNetworkSnapshot()
+        setHasPhysicalIPv4(snapshot.hasPhysicalIPv4)
+
+        // 记录自上次提交后曾观测到离线，避免瞬时断网回到同指纹时跳过恢复。
+        if !snapshot.hasPhysicalIPv4 {
+            offlineObservedSinceCommit = true
+        }
+
+        guard snapshot != lastObservedPhysicalSnapshot else {
+            return
+        }
+
+        lastObservedPhysicalSnapshot = snapshot
+        scheduleEnvironmentChange(snapshot: snapshot, reason: .physicalChange)
+    }
+
+    /// 取消旧防抖任务，按在线/离线档位与触发原因安排环境变更处理（在 `pathMonitorQueue` 调用）。
+    /// - Parameters:
+    ///   - snapshot: 最新读取的物理网络快照。
+    ///   - reason: 变更来源（物理事件或睡眠唤醒）。
+    func scheduleEnvironmentChange(snapshot: PhysicalNetworkSnapshot, reason: EnvironmentChangeReason) {
+        pendingPathDebounce?.cancel()
+        pendingPathDebounce = nil
+
+        // 唤醒原因在防抖窗口内保持粘性，防止 A→B→A 抖动冲掉待执行的唤醒恢复。
+        let effectiveReason: EnvironmentChangeReason = (pendingEnvironmentReason == .wake || reason == .wake)
+            ? .wake
+            : reason
+
+        // 睡眠唤醒且当前离线时立即入队收口，避免继续等待防抖窗口。
+        if effectiveReason == .wake && !snapshot.hasPhysicalIPv4 {
+            pendingEnvironmentReason = nil
+            offlineObservedSinceCommit = false
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.committedPhysicalSnapshot = snapshot
+                self.handleEnvironmentChange(snapshot: snapshot)
+            }
+            return
+        }
+
+        pendingEnvironmentReason = effectiveReason
+        let interval = snapshot.hasPhysicalIPv4 ? Self.onlineDebounceInterval : Self.offlineDebounceInterval
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let forceRecovery = self.offlineObservedSinceCommit
+            self.pendingPathDebounce = nil
+            self.pendingEnvironmentReason = nil
+            self.offlineObservedSinceCommit = false
+
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                // 唤醒或期间发生过瞬时离线时绕过指纹去重，避免同指纹回弹卡在离线中止后的旧状态。
+                if effectiveReason != .wake && !forceRecovery && snapshot == self.committedPhysicalSnapshot {
+                    return
+                }
+
+                self.committedPhysicalSnapshot = snapshot
+                self.handleEnvironmentChange(snapshot: snapshot)
+            }
+        }
+        pendingPathDebounce = work
+        pathMonitorQueue.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     /// 重置不可用期的指数退避计数与主备轮询游标。
@@ -478,21 +779,44 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         unavailablePrimaryCycleFailed = false
     }
 
-    /// 取消当前代次的全部探测、日志流与定时任务，并递增配置代次防止旧任务回写。
-    private func invalidateAutoRelaySession(resetToInactive: Bool) {
-        configGeneration += 1
+    /// 判断默认路由接口是否为本服务以外的 VPN/TUN 接口。
+    /// - Parameter routeIface: `routeInterface()` 返回的网卡名称。
+    /// - Returns: 命中非 `utun78` 的 `utun*` 接口时为 true。
+    private func isConflictingUtunInterface(_ routeIface: String) -> Bool {
+        routeIface.hasPrefix("utun") && routeIface != "utun78"
+    }
+
+    /// 取消全部在途探测与恢复定时器，并清空进行中标记（保留日志流与配置代次）。
+    private func cancelAllProbesAndTimers() {
+        tunCheckGeneration += 1
         activeSearchCancel?.cancelAll()
         activeSearchCancel = nil
-        logStreamCancel?.cancelAll()
-        logStreamCancel = nil
         cancelKeepaliveTimer()
         cancelBackoffTimer()
-
+        cancelTunBackoffTimer()
+        cancelManualBackoffTimer()
         searchInProgress = false
         singleRecheckInProgress = false
+    }
+
+    /// 取消当前代次的全部探测、日志流与定时任务，并递增配置代次防止旧任务回写。
+    /// - Parameters:
+    ///   - resetToInactive: 是否将链路与选点状态重置为未运行初始态。
+    ///   - sync: 是否立即刷新快照并评估通知；紧接着会切换为新会话或退出时可传 false 合并通知。
+    private func invalidateAutoRelaySession(resetToInactive: Bool, sync: Bool = true) {
+        configGeneration += 1
+        cancelAllProbesAndTimers()
+        logStreamCancel?.cancelAll()
+        logStreamCancel = nil
+
         logWarningCooldownUntil = 0
+        manualProbeCooldownUntil = 0
         pendingPrimarySearch = false
         needsControlSync = false
+        manualRelayName = nil
+        tunHealAttempts = 0
+        tunBackoffStep = 0
+        manualBackoffStep = 0
         resetUnavailableBackoffState()
 
         if resetToInactive {
@@ -500,18 +824,23 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             selectedCandidate = nil
             activeDelayMs = nil
             selectionVersion = 0
+            networkConfirmedOnCurrentGen = false
+            tunHealthy = false
+            linkState = .inactive
         }
 
-        syncSnapshot()
+        if sync {
+            syncSnapshot()
+        }
     }
 
     /// 为已通过默认阻断校验的自动配置启动新代次：开启日志流与首轮主机场优先探测。
     private func startAutoRelaySession(plan: AutoRelayPlan) {
-        invalidateAutoRelaySession(resetToInactive: true)
+        invalidateAutoRelaySession(resetToInactive: true, sync: false)
         activePlan = plan
         autoState = .probing
         selectionVersion = 0
-        syncSnapshot()
+        tunHealthy = true
 
         let expectedGen = configGeneration
         let expectedNetGen = networkGeneration
@@ -522,63 +851,718 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         logStreamCancel = streamCancel
         startLogWarningStream(configGen: expectedGen, secret: secret, socket: socket, cancelGroup: streamCancel)
 
+        guard currentHasPhysicalIPv4() else {
+            // 无物理 IPv4 时保持离线挂起且不扫池，静待 SCDynamicStore 在线事件恢复。
+            networkConfirmedOnCurrentGen = false
+            linkState = .offline
+            syncSnapshot()
+            return
+        }
+
+        // 初始启动与热重载已确认物理网络在线，按规格直接进入就绪链路态，避免回滚探测误显切网或抑制不可用告警。
+        networkConfirmedOnCurrentGen = true
+        linkState = .ready
+        syncSnapshot()
+
         launchPoolSearch(
             plan: plan,
             configGen: expectedGen,
             netGen: expectedNetGen,
             currentCandidate: nil,
-            preFailedInternalName: nil,
-            isInitialSearch: true
+            preFailedInternalName: nil
         )
     }
 
-    /// 在物理路径变化或唤醒后作废旧探测，按主机场优先重新选点。
-    private func handleEnvironmentChange() {
+    /// 为已就绪的手动配置写入内存状态，不启动周期保活定时器或日志流。
+    /// - Parameter config: 已生效的受限内核配置。
+    private func activateManualSession(config: [String: Any]) {
+        invalidateAutoRelaySession(resetToInactive: true, sync: false)
+        let groups = config["proxy-groups"] as? [[String: Any]]
+        let proxies = groups?.first?["proxies"] as? [String]
+        manualRelayName = proxies?.first
+        tunHealthy = true
+        networkConfirmedOnCurrentGen = true
+        linkState = .ready
+        syncSnapshot()
+    }
+
+    /// 通过原生 `getaddrinfo` 校验本机 fake-ip DNS 是否返回 `198.18.0.0/16`。
+    /// - Parameter timeout: 等待系统解析返回的超时秒数。
+    /// - Returns: 至少返回 1 个 IPv4 且全部落入 `198.18.0.0/16` 时为 true。
+    func checkLocalFakeIPDNS(timeout: TimeInterval = 1.5) -> Bool {
+        var randomBytes = [UInt8](repeating: 0, count: 8)
+        arc4random_buf(&randomBytes, randomBytes.count)
+        let hex = randomBytes.map { String(format: "%02x", $0) }.joined()
+        let host = "se-\(hex).google.com"
+        let done = DispatchSemaphore(value: 0)
+
+        final class ResultBox {
+            var matched = false
+        }
+        let box = ResultBox()
+
+        DispatchQueue.global(qos: .utility).async {
+            defer { done.signal() }
+
+            var hints = addrinfo()
+            hints.ai_family = AF_INET
+            hints.ai_socktype = SOCK_STREAM
+
+            var res: UnsafeMutablePointer<addrinfo>?
+            let code = host.withCString { cHost in
+                "443".withCString { cPort in
+                    getaddrinfo(cHost, cPort, &hints, &res)
+                }
+            }
+            guard code == 0, let first = res else {
+                return
+            }
+            defer { freeaddrinfo(first) }
+
+            var count = 0
+            var cursor: UnsafeMutablePointer<addrinfo>? = first
+            while let current = cursor {
+                defer { cursor = current.pointee.ai_next }
+                guard current.pointee.ai_family == AF_INET,
+                      let sockaddr = current.pointee.ai_addr else {
+                    return
+                }
+
+                let sin = sockaddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
+                let firstOctet = (ip >> 24) & 0xFF
+                let secondOctet = (ip >> 16) & 0xFF
+                guard firstOctet == 198, secondOctet == 18 else {
+                    return
+                }
+
+                count += 1
+            }
+
+            // 仅在 signal 前写入，超时返回的调用方不会读取该对象。
+            box.matched = count > 0
+        }
+
+        guard done.wait(timeout: .now() + timeout) == .success else {
+            return false
+        }
+
+        return box.matched
+    }
+
+    /// 在 TUN/DNS 掉接管时原地重载 `runtime/active.json` 自愈，不递增 `configGeneration`（仅在 `queue` 内调用）。
+    /// - Parameter plan: 自动模式的拓扑计划；手动模式传 nil。
+    /// - Returns: 重载、就绪等待及外层阻断校验均成功时为 true。
+    private func reloadActiveConfigForTunHeal(plan: AutoRelayPlan?) -> Bool {
+        guard child > 0, active != nil else {
+            return false
+        }
+
+        let activePath = runtime.appendingPathComponent("active.json").path
+        guard trustedRootPath(activePath, directory: false) else {
+            return false
+        }
+
+        // 先取消旧探测，防止重载切换期间残留 curl 并发写入代理组。
+        activeSearchCancel?.cancelAll()
+        activeSearchCancel = nil
+        searchInProgress = false
+        singleRecheckInProgress = false
+
+        do {
+            _ = try api("/configs?force=true", body: ["path": activePath])
+            try waitReady()
+            if let plan {
+                try ensureDefaultRejectBlocked(plan: plan)
+                // 原地重载会把外层重置为 REJECT，同步清掉旧选择避免保活误测已断开的节点。
+                if selectedCandidate != nil {
+                    selectionVersion += 1
+                    selectedCandidate = nil
+                    activeDelayMs = nil
+                }
+                needsControlSync = false
+            }
+            return true
+        } catch {
+            if plan != nil {
+                needsControlSync = true
+            }
+            return false
+        }
+    }
+
+    /// 在后台清理旧连接前复核服务仍在运行且配置与网络代次未推进，避免误断新代次或已停服连接。
+    /// - Parameters:
+    ///   - configGenerationID: 发起清理时的配置代次标识。
+    ///   - networkGeneration: 发起清理时的物理网络代次。
+    /// - Returns: 服务仍运行且代次完全一致时为 true。
+    private func canCloseConnections(configGenerationID: String, networkGeneration: Int) -> Bool {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return snapshot.running
+            && snapshot.configGenerationID == configGenerationID
+            && snapshot.networkGeneration == networkGeneration
+    }
+
+    /// 在物理网络变化或唤醒后作废旧探测，离线时静默挂起，在线时清理死连接并校验 TUN/DNS 后恢复。
+    /// - Parameter snapshot: 已通过防抖确认的物理网络快照。
+    private func handleEnvironmentChange(snapshot: PhysicalNetworkSnapshot) {
         networkGeneration += 1
-        guard child > 0, let plan = activePlan else {
+        guard child > 0 else {
             syncSnapshot()
             return
         }
 
-        activeSearchCancel?.cancelAll()
-        activeSearchCancel = nil
-        cancelKeepaliveTimer()
-        cancelBackoffTimer()
-        searchInProgress = false
-        singleRecheckInProgress = false
+        let wasOffline = linkState == .offline
+        let isAuto = activePlan != nil
+
+        networkConfirmedOnCurrentGen = false
+        cancelAllProbesAndTimers()
         logWarningCooldownUntil = 0
+        manualProbeCooldownUntil = 0
         resetUnavailableBackoffState()
 
-        // 保留内核当前选择，但旧网络下的延迟和健康状态不能用于新一轮出口验证；记录待完成主池优先搜索。
-        pendingPrimarySearch = true
-        autoState = .probing
-        activeDelayMs = nil
-        syncSnapshot()
+        if isAuto {
+            // 保留内核当前选择，但旧网络下的延迟和健康状态不能用于新一轮出口验证；记录待完成主池优先搜索。
+            pendingPrimarySearch = true
+            activeDelayMs = nil
+        }
 
-        guard syncSelectionIfNeeded(plan: plan) else {
+        let closeCredentials = (snapshot.hasPhysicalIPv4 || !wasOffline)
+            ? active.map {
+                (secret: $0["secret"] as? String ?? "", socket: runtime.appendingPathComponent("controller.sock").path)
+            }
+            : nil
+
+        // 无可用物理 IPv4 时不切 unavailable、不启动探测，静待在线事件恢复。
+        if !snapshot.hasPhysicalIPv4 {
+            let expectedConfigGenID = "\(serviceInstanceID)-\(configGeneration)"
+            let expectedNetGen = networkGeneration
+
+            linkState = .offline
+            syncSnapshot()
+
+            if let closeCredentials {
+                // 先提交离线快照并广播，再在后台按代次复核后断开旧连接，避免 curl 阻塞串行队列。
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self,
+                          self.canCloseConnections(configGenerationID: expectedConfigGenID, networkGeneration: expectedNetGen) else {
+                        return
+                    }
+                    self.closeConnections(secret: closeCredentials.secret, socket: closeCredentials.socket)
+                }
+            }
+
             return
         }
 
-        launchPoolSearch(
-            plan: plan,
+        tunHealAttempts = 0
+        tunBackoffStep = 0
+        manualBackoffStep = 0
+        linkState = .recovering
+        if isAuto {
+            autoState = .probing
+        }
+        syncSnapshot()
+
+        // 在后台线程清理旧连接并检测路由与 fake-ip DNS，避免阻塞 XPC 串行队列。
+        dispatchTunHealthCheck(
+            allowAutoReload: true,
             configGen: configGeneration,
             netGen: networkGeneration,
-            currentCandidate: selectedCandidate,
-            preFailedInternalName: nil,
-            isInitialSearch: false
+            closeCredentials: closeCredentials
         )
     }
 
-    /// 处理手动重检，阻断或存在待完成的主池回切时重选，已有稳定线路时只复测该节点。
-    private func handleManualRecheck() {
-        guard child > 0, let plan = activePlan else {
+    /// 主动重置本网络代次的重载上限与退避档位，发起 TUN/DNS 复查并在健康后转入步骤 4 探活。
+    private func startTunRecoveryCheck() {
+        guard child > 0 else {
             return
         }
 
-        // 若不可用期小批退避探测恰在途，用户主动重检先重置退避步长。
-        if autoState == .unavailable && searchInProgress {
-            unavailableBackoffStep = 0
+        // 递增网络代次并标为非健康，作废冲突前回调并促使客户端在恢复后重新静默核验出口。
+        networkGeneration += 1
+        tunHealthy = false
+        cancelAllProbesAndTimers()
+        networkConfirmedOnCurrentGen = false
+        if activePlan != nil {
+            pendingPrimarySearch = true
+            activeDelayMs = nil
+        }
+
+        // 无物理 IPv4 时直接回落离线挂起，避免无网期触发重载或探测。
+        guard currentHasPhysicalIPv4() else {
+            linkState = .offline
+            syncSnapshot()
             return
+        }
+
+        tunHealAttempts = 0
+        tunBackoffStep = 0
+        manualBackoffStep = 0
+        linkState = .recovering
+        if activePlan != nil {
+            autoState = .probing
+        }
+        syncSnapshot()
+
+        dispatchTunHealthCheck(
+            allowAutoReload: true,
+            configGen: configGeneration,
+            netGen: networkGeneration
+        )
+    }
+
+    /// 递增本地检测代次，在后台队列可选清理旧连接并采集默认路由与 fake-ip DNS 结果。
+    /// - Parameters:
+    ///   - configGen: 发起检查时的配置代次。
+    ///   - netGen: 发起检查时的物理网络代次。
+    ///   - closeCredentials: 可选的已捕获控制凭证；传入时先按代次核验再断开旧连接。
+    ///   - completion: 回到串行队列处理检测结果的回调。
+    private func runTunHealthProbe(
+        configGen: Int,
+        netGen: Int,
+        closeCredentials: (secret: String, socket: String)? = nil,
+        completion: @escaping (NetworkService, String, Bool, Int) -> Void
+    ) {
+        // 递增检测代次，丢弃同网络代次内已取消或被新复查覆盖的旧结果。
+        tunCheckGeneration += 1
+        let checkGen = tunCheckGeneration
+        let expectedConfigGenID = "\(serviceInstanceID)-\(configGen)"
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            if let closeCredentials {
+                // 延迟到达的旧代次清理直接放弃，防止误断新网络下的连接。
+                guard self.canCloseConnections(
+                    configGenerationID: expectedConfigGenID,
+                    networkGeneration: netGen
+                ) else {
+                    return
+                }
+                self.closeConnections(secret: closeCredentials.secret, socket: closeCredentials.socket)
+            }
+
+            let routeIface = self.routeInterface()
+            // 仅默认路由已指向 utun78 时才探测 fake-ip，避免经物理网卡或其他 VPN 发起无意义解析。
+            let dnsOk = routeIface == "utun78" ? self.checkLocalFakeIPDNS() : false
+
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                completion(self, routeIface, dnsOk, checkGen)
+            }
+        }
+    }
+
+    /// 在后台工具队列执行可选旧连接清理与路由/fake-ip DNS 检测，结果回到串行队列处理。
+    /// - Parameters:
+    ///   - allowAutoReload: 检测到掉接管时是否允许原地重载一次。
+    ///   - configGen: 发起检查时的配置代次。
+    ///   - netGen: 发起检查时的物理网络代次。
+    ///   - closeCredentials: 可选的已捕获控制凭证；传入时先清理旧连接。
+    private func dispatchTunHealthCheck(
+        allowAutoReload: Bool,
+        configGen: Int,
+        netGen: Int,
+        closeCredentials: (secret: String, socket: String)? = nil
+    ) {
+        runTunHealthProbe(configGen: configGen, netGen: netGen, closeCredentials: closeCredentials) {
+            service, routeIface, dnsOk, checkGen in
+            service.handleTunHealthCheckResult(
+                routeIface: routeIface,
+                dnsOk: dnsOk,
+                allowAutoReload: allowAutoReload,
+                configGen: configGen,
+                netGen: netGen,
+                checkGen: checkGen
+            )
+        }
+    }
+
+    /// 处理一次后台路由与本机 fake-ip DNS 检测结果（仅在 `queue` 内调用）。
+    /// - Parameters:
+    ///   - routeIface: `routeInterface()` 返回的默认路由出口网卡名。
+    ///   - dnsOk: `checkLocalFakeIPDNS()` 返回的 fake-ip 校验结果。
+    ///   - allowAutoReload: 是否允许在 `tunHealAttempts < 1` 时重载 `active.json` 自愈。
+    ///   - configGen: 发起检查时的配置代次。
+    ///   - netGen: 发起检查时的物理网络代次。
+    ///   - checkGen: 发起检查时的本地检测代次。
+    private func handleTunHealthCheckResult(
+        routeIface: String,
+        dnsOk: Bool,
+        allowAutoReload: Bool,
+        configGen: Int,
+        netGen: Int,
+        checkGen: Int
+    ) {
+        guard child > 0,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              tunCheckGeneration == checkGen,
+              currentHasPhysicalIPv4() else {
+            return
+        }
+
+        // 情况 A：其他 VPN 接管默认路由，进入冲突态且不抢占路由或探测。
+        if isConflictingUtunInterface(routeIface) {
+            cancelAllProbesAndTimers()
+            tunHealthy = false
+            linkState = .tunConflict
+            syncSnapshot()
+            return
+        }
+
+        // 情况 C：路由与本机 fake-ip DNS 均正常，直接转入步骤 4 探活。
+        if routeIface == "utun78" && dnsOk {
+            tunHealthy = true
+            linkState = .recovering
+            if activePlan != nil {
+                autoState = .probing
+            }
+            cancelTunBackoffTimer()
+            syncSnapshot()
+            launchStep4Probe(configGen: configGen, netGen: netGen)
+            return
+        }
+
+        // 情况 B：本代次首次掉接管且允许重载时原地重载一次，再异步复核路由与 fake-ip DNS。
+        if allowAutoReload && tunHealAttempts < 1 && active != nil {
+            tunHealAttempts += 1
+            let healed = reloadActiveConfigForTunHeal(plan: activePlan)
+            guard child > 0,
+                  configGeneration == configGen,
+                  networkGeneration == netGen,
+                  currentHasPhysicalIPv4() else {
+                return
+            }
+
+            if healed {
+                dispatchTunHealthCheck(
+                    allowAutoReload: false,
+                    configGen: configGen,
+                    netGen: netGen
+                )
+                return
+            }
+        }
+
+        enterTunWaitingState(configGen: configGen, netGen: netGen)
+    }
+
+    /// TUN/DNS 自愈失败或达上限后进入等待态，并安排纯本地低频复查。
+    private func enterTunWaitingState(configGen: Int, netGen: Int) {
+        tunHealthy = false
+        linkState = .waiting
+        if activePlan != nil {
+            autoState = .unknown
+        }
+        syncSnapshot()
+        scheduleTunHealthBackoff(configGen: configGen, netGen: netGen)
+    }
+
+    /// 安排 TUN/DNS 本地低频复查（5s → 10s → 20s → 40s → 60s ±20%），不重复自动重载。
+    private func scheduleTunHealthBackoff(configGen: Int, netGen: Int) {
+        cancelTunBackoffTimer()
+        let index = min(tunBackoffStep, Self.tunBackoffSchedule.count - 1)
+        let delay = Self.tunBackoffSchedule[index] * Double.random(in: 0.8...1.2)
+        tunBackoffStep = min(tunBackoffStep + 1, Self.tunBackoffSchedule.count - 1)
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            self?.runTunHealthBackoffTick(configGen: configGen, netGen: netGen)
+        }
+        timer.resume()
+        tunBackoffTimer = timer
+    }
+
+    private func cancelTunBackoffTimer() {
+        tunBackoffTimer?.cancel()
+        tunBackoffTimer = nil
+    }
+
+    /// 执行一轮纯本地路由与 fake-ip DNS 复查，恢复后转入步骤 4 探活。
+    private func runTunHealthBackoffTick(configGen: Int, netGen: Int) {
+        cancelTunBackoffTimer()
+        guard child > 0,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              linkState == .waiting,
+              !tunHealthy,
+              currentHasPhysicalIPv4() else {
+            return
+        }
+
+        dispatchTunHealthCheck(
+            allowAutoReload: false,
+            configGen: configGen,
+            netGen: netGen
+        )
+    }
+
+    /// 在 TUN/DNS 健康后启动本网络代次的底层探活（自动模式走主池优先搜索，手动模式单点探活）。
+    private func launchStep4Probe(configGen: Int, netGen: Int) {
+        guard child > 0,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              linkState != .tunConflict,
+              currentHasPhysicalIPv4() else {
+            return
+        }
+
+        if let plan = activePlan {
+            guard syncSelectionIfNeeded(plan: plan) else {
+                return
+            }
+
+            launchPoolSearch(
+                plan: plan,
+                configGen: configGen,
+                netGen: netGen,
+                currentCandidate: selectedCandidate,
+                preFailedInternalName: nil
+            )
+            return
+        }
+
+        guard let relayName = manualRelayName else {
+            return
+        }
+
+        triggerManualRelayProbe(
+            relayName: relayName,
+            configGen: configGen,
+            netGen: netGen,
+            respectCooldown: false
+        )
+    }
+
+    /// 对手动模式指定节点发起单次探活；成功即停表，失败时仅在未确认代次切入 waiting 并指数退避。
+    private func triggerManualRelayProbe(
+        relayName: String,
+        configGen: Int,
+        netGen: Int,
+        respectCooldown: Bool
+    ) {
+        guard child > 0,
+              activePlan == nil,
+              manualRelayName == relayName,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              linkState != .tunConflict,
+              !singleRecheckInProgress else {
+            return
+        }
+
+        if respectCooldown && ProcessInfo.processInfo.systemUptime < manualProbeCooldownUntil {
+            return
+        }
+
+        guard currentHasPhysicalIPv4() else {
+            return
+        }
+
+        cancelManualBackoffTimer()
+        let secret = controllerSecret
+        let socket = runtime.appendingPathComponent("controller.sock").path
+        let probeCancel = CancellableProcessGroup()
+        activeSearchCancel = probeCancel
+        singleRecheckInProgress = true
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let outcome = self.probeAutoCandidate(
+                relayName,
+                secret: secret,
+                socket: socket,
+                groups: [probeCancel]
+            )
+
+            self.queue.async { [weak self] in
+                guard let self,
+                      self.child > 0,
+                      self.activePlan == nil,
+                      self.manualRelayName == relayName,
+                      self.configGeneration == configGen,
+                      self.networkGeneration == netGen,
+                      self.activeSearchCancel === probeCancel else {
+                    return
+                }
+
+                self.singleRecheckInProgress = false
+                self.activeSearchCancel = nil
+
+                guard self.linkState != .tunConflict,
+                      self.linkState != .offline,
+                      self.currentHasPhysicalIPv4() else {
+                    return
+                }
+
+                if respectCooldown {
+                    self.manualProbeCooldownUntil = ProcessInfo.processInfo.systemUptime + Self.logWarningCooldown
+                }
+
+                if case .ok = outcome {
+                    if !self.tunHealthy {
+                        self.verifyTunHealthBeforeManualReady(configGen: configGen, netGen: netGen)
+                        return
+                    }
+
+                    self.networkConfirmedOnCurrentGen = true
+                    self.linkState = .ready
+                    self.manualBackoffStep = 0
+                    self.cancelManualBackoffTimer()
+                    self.syncSnapshot()
+                    return
+                }
+
+                if !self.networkConfirmedOnCurrentGen {
+                    self.linkState = .waiting
+                    self.syncSnapshot()
+                    self.scheduleManualBackoff(configGen: configGen, netGen: netGen)
+                }
+            }
+        }
+    }
+
+    /// 手动单节点探活通过但 TUN/DNS 尚未标绿时，先做一次本地路由与 fake-ip 复核。
+    private func verifyTunHealthBeforeManualReady(configGen: Int, netGen: Int) {
+        runTunHealthProbe(configGen: configGen, netGen: netGen) { service, routeIface, dnsOk, checkGen in
+            guard service.child > 0,
+                  service.activePlan == nil,
+                  service.manualRelayName != nil,
+                  service.configGeneration == configGen,
+                  service.networkGeneration == netGen,
+                  service.tunCheckGeneration == checkGen,
+                  service.linkState != .tunConflict,
+                  service.linkState != .offline,
+                  service.currentHasPhysicalIPv4() else {
+                return
+            }
+
+            if service.isConflictingUtunInterface(routeIface) {
+                service.cancelAllProbesAndTimers()
+                service.tunHealthy = false
+                service.linkState = .tunConflict
+                service.syncSnapshot()
+                return
+            }
+
+            if routeIface == "utun78" && dnsOk {
+                service.tunHealthy = true
+                service.networkConfirmedOnCurrentGen = true
+                service.linkState = .ready
+                service.manualBackoffStep = 0
+                service.cancelManualBackoffTimer()
+                service.syncSnapshot()
+                return
+            }
+
+            service.enterTunWaitingState(configGen: configGen, netGen: netGen)
+        }
+    }
+
+    /// 安排手动模式单节点指数退避复测（2s → 5s → 10s → 20s → 40s → 60s ±20%）。
+    private func scheduleManualBackoff(configGen: Int, netGen: Int) {
+        cancelManualBackoffTimer()
+        let index = min(manualBackoffStep, Self.manualBackoffSchedule.count - 1)
+        let delay = Self.manualBackoffSchedule[index] * Double.random(in: 0.8...1.2)
+        manualBackoffStep = min(manualBackoffStep + 1, Self.manualBackoffSchedule.count - 1)
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            self?.runManualBackoffTick(configGen: configGen, netGen: netGen)
+        }
+        timer.resume()
+        manualBackoffTimer = timer
+    }
+
+    private func cancelManualBackoffTimer() {
+        manualBackoffTimer?.cancel()
+        manualBackoffTimer = nil
+    }
+
+    /// 执行一轮手动模式单节点退避复测；无物理 IPv4 或冲突态时直接中止。
+    private func runManualBackoffTick(configGen: Int, netGen: Int) {
+        cancelManualBackoffTimer()
+        guard child > 0,
+              activePlan == nil,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              linkState != .offline,
+              linkState != .tunConflict,
+              let relayName = manualRelayName,
+              !singleRecheckInProgress,
+              currentHasPhysicalIPv4() else {
+            return
+        }
+
+        triggerManualRelayProbe(
+            relayName: relayName,
+            configGen: configGen,
+            netGen: netGen,
+            respectCooldown: false
+        )
+    }
+
+    /// 处理手动重检，支持退出 TUN 冲突、重载异常 TUN、手动单节点复测与自动模式重选。
+    private func handleManualRecheck() {
+        guard child > 0 else {
+            return
+        }
+
+        if linkState == .tunConflict {
+            guard !isConflictingUtunInterface(routeInterface()) else {
+                return
+            }
+
+            startTunRecoveryCheck()
+            return
+        }
+
+        if linkState == .waiting && !tunHealthy {
+            startTunRecoveryCheck()
+            return
+        }
+
+        if linkState == .offline || linkState == .recovering {
+            return
+        }
+
+        guard let plan = activePlan else {
+            guard currentHasPhysicalIPv4(), let relayName = manualRelayName else {
+                return
+            }
+
+            if linkState == .waiting {
+                cancelManualBackoffTimer()
+                manualBackoffStep = 0
+                triggerManualRelayProbe(
+                    relayName: relayName,
+                    configGen: configGeneration,
+                    netGen: networkGeneration,
+                    respectCooldown: false
+                )
+                return
+            }
+
+            if linkState == .ready {
+                triggerManualRelayProbe(
+                    relayName: relayName,
+                    configGen: configGeneration,
+                    netGen: networkGeneration,
+                    respectCooldown: true
+                )
+            }
+            return
+        }
+
+        // 不可用期小批退避探测在途时先取消该批，转入下方统一全池重探路径。
+        if autoState == .unavailable && searchInProgress {
+            activeSearchCancel?.cancelAll()
+            activeSearchCancel = nil
+            searchInProgress = false
         }
 
         guard autoState != .probing, !searchInProgress, syncSelectionIfNeeded(plan: plan) else {
@@ -601,8 +1585,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             configGen: configGeneration,
             netGen: networkGeneration,
             currentCandidate: selectedCandidate,
-            preFailedInternalName: nil,
-            isInitialSearch: false
+            preFailedInternalName: nil
         )
     }
 
@@ -665,6 +1648,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             // 保留上次确认的选择仅供下次比对，不能用它的单点测速代替内核回读。
             autoState = .unknown
             activeDelayMs = nil
+            if !networkConfirmedOnCurrentGen {
+                linkState = .waiting
+            }
             syncSnapshot()
             scheduleKeepaliveTimer(configGen: configGeneration, netGen: networkGeneration)
             return false
@@ -694,7 +1680,12 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     ///   - netGen: 定时器绑定的物理网络代次。
     private func runKeepaliveTick(configGen: Int, netGen: Int) {
         cancelKeepaliveTimer()
-        guard child > 0, configGeneration == configGen, networkGeneration == netGen, let plan = activePlan else {
+        guard child > 0,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              linkState != .offline,
+              linkState != .tunConflict,
+              let plan = activePlan else {
             return
         }
 
@@ -714,8 +1705,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 configGen: configGen,
                 netGen: netGen,
                 currentCandidate: selectedCandidate,
-                preFailedInternalName: nil,
-                isInitialSearch: false
+                preFailedInternalName: nil
             )
             return
         }
@@ -757,16 +1747,17 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 guard self.child > 0,
                       self.configGeneration == expectedGen,
                       self.networkGeneration == expectedNetGen,
-                      self.activePlan == plan else {
+                      self.activePlan == plan,
+                      self.activeSearchCancel === probeCancel else {
                     return
                 }
 
                 self.singleRecheckInProgress = false
-                if self.activeSearchCancel === probeCancel {
-                    self.activeSearchCancel = nil
-                }
+                self.activeSearchCancel = nil
 
-                guard self.selectedCandidate == candidate else {
+                guard self.linkState != .tunConflict,
+                      self.linkState != .offline,
+                      self.selectedCandidate == candidate else {
                     return
                 }
 
@@ -792,8 +1783,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                         configGen: expectedGen,
                         netGen: expectedNetGen,
                         currentCandidate: candidate,
-                        preFailedInternalName: candidate.internalName,
-                        isInitialSearch: false
+                        preFailedInternalName: candidate.internalName
                     )
 
                 case .unknown:
@@ -836,9 +1826,16 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         guard child > 0,
               configGeneration == configGen,
               networkGeneration == netGen,
+              linkState != .offline,
+              linkState != .tunConflict,
               autoState == .unavailable,
               !searchInProgress,
               let plan = activePlan else {
+            return
+        }
+
+        // 物理无网时中止退避探测且不重排下一轮，静待 SCDynamicStore 在线回调恢复。
+        guard currentHasPhysicalIPv4() else {
             return
         }
 
@@ -889,13 +1886,17 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                       self.configGeneration == configGen,
                       self.networkGeneration == netGen,
                       self.activePlan == plan,
-                      self.autoState == .unavailable else {
+                      self.autoState == .unavailable,
+                      self.activeSearchCancel === probeCancel else {
                     return
                 }
 
                 self.searchInProgress = false
-                if self.activeSearchCancel === probeCancel {
-                    self.activeSearchCancel = nil
+                self.activeSearchCancel = nil
+
+                // 批次探测期间若物理网络离线，丢弃本轮结果且不重排退避，避免污染失败集合。
+                guard self.currentHasPhysicalIPv4() else {
+                    return
                 }
 
                 // 当轮只要有任意主池候选可用，无条件优先恢复主池。
@@ -959,8 +1960,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         configGen: Int,
         netGen: Int,
         currentCandidate: AutoRelayCandidate?,
-        preFailedInternalName: String?,
-        isInitialSearch: Bool
+        preFailedInternalName: String?
     ) {
         activeSearchCancel?.cancelAll()
         cancelKeepaliveTimer()
@@ -1028,13 +2028,16 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 guard self.child > 0,
                       self.configGeneration == configGen,
                       self.networkGeneration == netGen,
-                      self.activePlan == plan else {
+                      self.activePlan == plan,
+                      self.activeSearchCancel === searchCancel else {
                     return
                 }
 
                 self.searchInProgress = false
-                if self.activeSearchCancel === searchCancel {
-                    self.activeSearchCancel = nil
+                self.activeSearchCancel = nil
+
+                guard self.linkState != .tunConflict, self.linkState != .offline else {
+                    return
                 }
 
                 if let winner = finalChoice {
@@ -1049,17 +2052,23 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 }
 
                 if allCandidatesFailed {
+                    // 搜索返回全败后若已离线，放弃切换 REJECT，避免把无网误记为节点全失效。
+                    guard self.currentHasPhysicalIPv4() else {
+                        return
+                    }
+
                     self.applyRejectBlock(plan: plan, configGen: configGen, netGen: netGen)
                     return
                 }
 
                 if endedUnknown {
-                    // 首次启动遇 unknown 直接暴露给 await_core 触发回滚；运行中保留现状等待下轮复测。
+                    // 暴露 unknown 供首次启动回滚，同时始终安排保活重探，防止非等待回滚永久停在 REJECT。
                     self.autoState = .unknown
-                    self.syncSnapshot()
-                    if !isInitialSearch {
-                        self.scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+                    if !self.networkConfirmedOnCurrentGen && self.currentHasPhysicalIPv4() {
+                        self.linkState = .waiting
                     }
+                    self.syncSnapshot()
+                    self.scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
                 }
             }
         }
@@ -1105,7 +2114,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         var sawUnknown = false
 
         while index < ordered.count {
-            if searchCancel.isCancelled {
+            if searchCancel.isCancelled || !currentHasPhysicalIPv4() {
                 return .incompleteUnknown
             }
 
@@ -1136,7 +2145,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             }
             group.wait()
 
-            if searchCancel.isCancelled {
+            if searchCancel.isCancelled || !currentHasPhysicalIPv4() {
                 return .incompleteUnknown
             }
 
@@ -1205,7 +2214,11 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         configGen: Int,
         netGen: Int
     ) {
-        guard child > 0, configGeneration == configGen, networkGeneration == netGen, activePlan == plan else {
+        guard child > 0,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              linkState != .tunConflict,
+              activePlan == plan else {
             return
         }
 
@@ -1255,6 +2268,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             selectedCandidate = target
             activeDelayMs = delayMs
             autoState = delayMs <= autoDelayThresholdMilliseconds ? .ready : .degraded
+            networkConfirmedOnCurrentGen = true
+            linkState = .ready
+            tunHealthy = true
             pendingPrimarySearch = false
             needsControlSync = false
             resetUnavailableBackoffState()
@@ -1263,6 +2279,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         } catch {
             // 写入超时可能已在内核生效，标记待同步并暴露 unknown，下一轮先读取真实状态。
             autoState = .unknown
+            if !networkConfirmedOnCurrentGen {
+                linkState = .waiting
+            }
             needsControlSync = true
             syncSnapshot()
             scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
@@ -1271,7 +2290,12 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
 
     /// 全部候选明确失败后将外层切至 REJECT 并回读确认，然后进入退避恢复周期。
     private func applyRejectBlock(plan: AutoRelayPlan, configGen: Int, netGen: Int) {
-        guard child > 0, configGeneration == configGen, networkGeneration == netGen, activePlan == plan else {
+        guard child > 0,
+              configGeneration == configGen,
+              networkGeneration == netGen,
+              linkState != .tunConflict,
+              activePlan == plan,
+              currentHasPhysicalIPv4() else {
             return
         }
 
@@ -1300,6 +2324,10 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             selectedCandidate = nil
             activeDelayMs = nil
             autoState = .unavailable
+            // 仅在当前网络代次尚未确认通网时保持等待态，同网稳态故障保留 ready 以触发既有告警。
+            if !networkConfirmedOnCurrentGen {
+                linkState = .waiting
+            }
             pendingPrimarySearch = false
             needsControlSync = false
             resetUnavailableBackoffState()
@@ -1309,6 +2337,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         } catch {
             // 阻断写入失败绝不声称 unavailable，暴露 unknown 待下一轮复核。
             autoState = .unknown
+            if !networkConfirmedOnCurrentGen {
+                linkState = .waiting
+            }
             needsControlSync = true
             syncSnapshot()
             scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
@@ -1357,72 +2388,82 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             guard let self else { return }
 
             while !cancelGroup.isCancelled {
-                let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-                task.arguments = [
-                    "-q", "-sS", "-N",
-                    "--proxy", "", "--noproxy", "*",
-                    "--unix-socket", socket,
-                    "--header", "@-",
-                    "http://localhost/logs?level=warning"
-                ]
-                task.environment = self.environment
-                task.standardError = FileHandle.nullDevice
+                // 外层和内层循环均显式排干自动释放池，避免 GCD 常驻循环持续累积 Foundation 临时对象。
+                let shouldContinue = autoreleasepool { () -> Bool in
+                    let task = Process()
+                    task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+                    task.arguments = [
+                        "-q", "-sS", "-N",
+                        "--proxy", "", "--noproxy", "*",
+                        "--unix-socket", socket,
+                        "--header", "@-",
+                        "http://localhost/logs?level=warning"
+                    ]
+                    task.environment = self.environment
+                    task.standardError = FileHandle.nullDevice
 
-                let outputPipe = Pipe()
-                task.standardOutput = outputPipe
+                    let outputPipe = Pipe()
+                    task.standardOutput = outputPipe
 
-                do {
-                    try self.startControllerCurl(task, secret: secret, groups: [cancelGroup])
-                } catch {
-                    if !self.sleepCancellable(seconds: 2.0, cancelGroup: cancelGroup) {
-                        return
-                    }
-                    continue
-                }
-
-                // 分块读取流式日志并限制单行缓冲上限，防止异常长行导致内存持续增长。
-                let reader = outputPipe.fileHandleForReading
-                var buffer = Data()
-                var droppingOversizedLine = false
-
-                while !cancelGroup.isCancelled {
-                    let chunk = reader.availableData
-                    if chunk.isEmpty {
-                        break
+                    do {
+                        try self.startControllerCurl(task, secret: secret, groups: [cancelGroup])
+                    } catch {
+                        return self.sleepCancellable(seconds: 2.0, cancelGroup: cancelGroup)
                     }
 
-                    for byte in chunk {
-                        if byte == 10 {
-                            if !droppingOversizedLine && !buffer.isEmpty {
-                                self.handleLogWarningLine(buffer, configGen: configGen)
+                    // 分块读取流式日志并限制单行缓冲上限，防止异常长行导致内存持续增长。
+                    let reader = outputPipe.fileHandleForReading
+                    var buffer = Data()
+                    var droppingOversizedLine = false
+
+                    while !cancelGroup.isCancelled {
+                        let hasMore = autoreleasepool { () -> Bool in
+                            let chunk = reader.availableData
+                            if chunk.isEmpty {
+                                return false
                             }
-                            buffer.removeAll(keepingCapacity: true)
-                            droppingOversizedLine = false
-                            continue
+
+                            for byte in chunk {
+                                if byte == 10 {
+                                    if !droppingOversizedLine && !buffer.isEmpty {
+                                        self.handleLogWarningLine(buffer, configGen: configGen)
+                                    }
+                                    buffer.removeAll(keepingCapacity: true)
+                                    droppingOversizedLine = false
+                                    continue
+                                }
+
+                                if droppingOversizedLine {
+                                    continue
+                                }
+
+                                if buffer.count >= Self.maxLogLineBytes {
+                                    buffer.removeAll(keepingCapacity: false)
+                                    droppingOversizedLine = true
+                                    continue
+                                }
+
+                                buffer.append(byte)
+                            }
+
+                            return true
                         }
 
-                        if droppingOversizedLine {
-                            continue
+                        if !hasMore {
+                            break
                         }
-
-                        if buffer.count >= Self.maxLogLineBytes {
-                            buffer.removeAll(keepingCapacity: false)
-                            droppingOversizedLine = true
-                            continue
-                        }
-
-                        buffer.append(byte)
                     }
+
+                    if task.isRunning {
+                        kill(task.processIdentifier, SIGKILL)
+                    }
+                    task.waitUntilExit()
+                    cancelGroup.unregister(task)
+
+                    return self.sleepCancellable(seconds: 2.0, cancelGroup: cancelGroup)
                 }
 
-                if task.isRunning {
-                    kill(task.processIdentifier, SIGKILL)
-                }
-                task.waitUntilExit()
-                cancelGroup.unregister(task)
-
-                if !self.sleepCancellable(seconds: 2.0, cancelGroup: cancelGroup) {
+                if !shouldContinue {
                     return
                 }
             }
@@ -1460,6 +2501,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                   self.child > 0,
                   self.configGeneration == configGen,
                   self.activePlan != nil,
+                  self.linkState == .ready,
                   self.autoState == .ready || self.autoState == .degraded,
                   let current = self.selectedCandidate else {
                 return
@@ -1734,13 +2776,30 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         if result.isEmpty { return [:] as [String: Any] }
         return try JSONSerialization.jsonObject(with: result)
     }
+
     /// 断开内核当前跟踪的全部连接；失败不影响已生效的配置，旧连接自然结束后同样按新规则走。
     func closeConnections() {
-        let secret = active?["secret"] as? String ?? ""
-        let authHeader = Data("Authorization: Bearer \(secret)\n".utf8)
-        _ = try? command("/usr/bin/curl", ["-fsS", "--max-time", "3", "--unix-socket", runtime.appendingPathComponent("controller.sock").path,
-                                           "--header", "@-", "-X", "DELETE", "http://localhost/connections"], input: authHeader, timeout: 4)
+        closeConnections(
+            secret: active?["secret"] as? String ?? "",
+            socket: runtime.appendingPathComponent("controller.sock").path
+        )
     }
+
+    /// 使用已捕获的控制凭证与套接字路径断开全部连接，供后台线程无竞态调用。
+    /// - Parameters:
+    ///   - secret: 控制器认证令牌。
+    ///   - socket: 控制器 Unix 套接字路径。
+    private func closeConnections(secret: String, socket: String) {
+        let authHeader = Data("Authorization: Bearer \(secret)\n".utf8)
+        _ = try? command(
+            "/usr/bin/curl",
+            ["-fsS", "--max-time", "3", "--unix-socket", socket,
+             "--header", "@-", "-X", "DELETE", "http://localhost/connections"],
+            input: authHeader,
+            timeout: 4
+        )
+    }
+
     func nodeDelays(_ names: [String], secret: String, socket: String) -> [[String: Any]] {
         let results = DelayProbeResults(names: names)
         // 名称已在串行队列中按当时运行的配置校验；测速期间内核若被切换，未完成的探测只会记为失败。
@@ -1831,7 +2890,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     try ensureDefaultRejectBlocked(plan: plan)
                     startAutoRelaySession(plan: plan)
                 } else {
-                    invalidateAutoRelaySession(resetToInactive: true)
+                    activateManualSession(config: config)
                 }
             } catch {
                 if let previous {
@@ -1847,7 +2906,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                             try ensureDefaultRejectBlocked(plan: previousPlan)
                             startAutoRelaySession(plan: previousPlan)
                         } else {
-                            invalidateAutoRelaySession(resetToInactive: true)
+                            activateManualSession(config: previous)
                         }
                     } catch {
                         try? stop()
@@ -1860,7 +2919,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             // 只检测冲突，不停止其他客户端或修改它们的配置。
             if routeInterface().hasPrefix("utun") || if_nametoindex("utun78") != 0 { throw NetworkFailure.message("检测到其他 VPN/TUN 正在接管网络。请先停止它，再开始连接。") }
             activePlan = nil
-            invalidateAutoRelaySession(resetToInactive: true)
+            invalidateAutoRelaySession(resetToInactive: true, sync: false)
             let path = try writeConfig(config, name: "active.json")
             try spawnCore(path); active = config
 
@@ -1870,7 +2929,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     try ensureDefaultRejectBlocked(plan: plan)
                     startAutoRelaySession(plan: plan)
                 } else {
-                    syncSnapshot()
+                    activateManualSession(config: config)
                 }
             } catch {
                 try? stop()
@@ -1922,7 +2981,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     }
     func stop() throws {
         activePlan = nil
-        invalidateAutoRelaySession(resetToInactive: true)
+        invalidateAutoRelaySession(resetToInactive: true, sync: false)
 
         if child > 0 {
             let pid = child; kill(pid, SIGTERM)

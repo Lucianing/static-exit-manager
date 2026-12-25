@@ -842,6 +842,7 @@ class BackendTests(unittest.TestCase):
         source = {'proxies': [{**self.source['proxies'][0], 'name': '美国节点'}]}
         b.put_json(self.data / 'subscriptions.json', [self.item, other])
         b.put_json(b.cache_path(other), source)
+        b.put_json(self.data / 'settings.json', {**self.preferences, 'relays': {**self.preferences['relays'], other['uid']: '美国节点'}})
         b.put_json(self.data / 'active.json', self.make_config())
         state = {'running': True, 'tun': True, 'state_known': True, 'service_status': 'enabled'}
         with patch.object(b, 'validate_core'), patch.object(b, 'service_status', return_value=state), patch.object(b, 'service', return_value={'ok': True, **state}) as service, patch.object(b, 'await_core'), patch.object(b, 'verify_exit', return_value=self.profile['expected']) as exit_check, patch.object(b, 'verify_system_network', return_value={'ip': self.profile['expected'], 'warning': ''}) as system_check:

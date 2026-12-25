@@ -1,11 +1,17 @@
 #!/bin/zsh
 # 构建自包含应用：内置独立 Python、PyYAML、Mihomo 内核和网络服务安装文件，目标电脑无需 Python/Ruby。
-# 用法：./build.sh [目标目录]，默认安装到 ~/Applications。
+# 用法：./build.sh [目标目录]，默认安装到 /Applications。
 set -eu
 cd "$(dirname "$0")"
 VERSION=0.3.22
 BUILD=27
-DEST="${1:-$HOME/Applications}"
+DEST="${1:-/Applications}"
+# 编译前先检查目标目录可写性，避免非管理员跑完全部构建后才在安装阶段报错。
+CHECK_DIR="${DEST:A}"
+while [[ ! -e "$CHECK_DIR" && "$CHECK_DIR" != "/" ]]; do
+  CHECK_DIR="${CHECK_DIR:h}"
+done
+[[ -w "$CHECK_DIR" ]] || { print -u2 "目标目录不可写：$DEST（非管理员请改用 ./build.sh \"\$HOME/Applications\"）"; exit 1; }
 # 独立 Python 来自 uv 管理的 python-build-standalone；也可用 PYTHON_HOME 指定解压后的根目录。
 PYTHON_HOME="${PYTHON_HOME:-$(dirname "$(dirname "$(realpath "$(uv python find --managed-python 3.12)")")")}"
 [[ -x "$PYTHON_HOME/bin/python3.12" ]] || { print -u2 "找不到独立 Python 3.12，请先执行 uv python install 3.12"; exit 1; }
@@ -14,14 +20,19 @@ lipo -archs "$PYTHON_HOME/bin/python3.12" | grep -qw arm64 || { print -u2 "独�
 if [[ ! -x vendor/mihomo ]]; then gunzip -c vendor/mihomo.gz > vendor/mihomo; chmod +x vendor/mihomo; fi
 [[ "$(shasum -a 256 vendor/mihomo | cut -d ' ' -f 1)" == "$(sed -n 's/.*"mihomo": "\([0-9a-f]*\)".*/\1/p' vendor/manifest.json)" ]] || { print -u2 "vendor/mihomo 校验失败"; exit 1; }
 STAGE=$(mktemp -d /tmp/static-exit-standalone.XXXXXX)
-trap 'rm -rf "$STAGE"' EXIT
+STAGED=''
+cleanup_build() {
+  rm -rf "$STAGE"
+  [[ -n "$STAGED" ]] && rm -rf "$STAGED"
+}
+trap cleanup_build EXIT
 APP="$STAGE/静态出口管理器个人版.app"
 RES="$APP/Contents/Resources"
 mkdir -p "$APP/Contents/MacOS" "$RES/geodata" "$RES/service" "$RES/pylib"
 cp App.swift "$STAGE/main.swift"
 swiftc -swift-version 5 -O -framework SwiftUI -framework Security "$STAGE/main.swift" ServiceClient.swift ServiceProtocol.swift -o "$APP/Contents/MacOS/StaticExitManager"
 cp Helper.swift "$STAGE/main.swift"
-swiftc -swift-version 5 -O -framework Foundation "$STAGE/main.swift" ServiceProtocol.swift NetworkPolicy.swift -o "$RES/service/local.staticexit.network"
+swiftc -swift-version 5 -O -framework Foundation -framework SystemConfiguration "$STAGE/main.swift" ServiceProtocol.swift NetworkPolicy.swift -o "$RES/service/local.staticexit.network"
 cp backend.py "$RES/backend.py"
 cp -R vendor/pylib/yaml vendor/pylib/LICENSE-pyyaml "$RES/pylib/"
 # 图标由 make_icon.swift 生成并随源码保存；重新设计后执行 swift make_icon.swift Assets。
@@ -72,7 +83,33 @@ find "$RES" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -u+x \) -print0 
 done
 codesign --force --sign - "$APP"
 mkdir -p "$DEST"
-rm -rf "$DEST/静态出口管理器个人版.app"
-ditto --norsrc --noextattr --noqtn "$APP" "$DEST/静态出口管理器个人版.app"
-codesign --verify --deep --strict "$DEST/静态出口管理器个人版.app"
-print "$DEST/静态出口管理器个人版.app"
+TARGET="$DEST/静态出口管理器个人版.app"
+STAGED="$DEST/.静态出口管理器个人版.app.new"
+BACKUP="$DEST/.静态出口管理器个人版.app.old"
+rm -rf "$STAGED" "$BACKUP"
+ditto --norsrc --noextattr --noqtn "$APP" "$STAGED"
+codesign --verify --deep --strict "$STAGED"
+# 验签通过后再原子替换已有应用，防止拷贝中途失败留下损坏或缺失的安装包。
+if [[ -e "$TARGET" ]]; then
+  mv "$TARGET" "$BACKUP"
+  if ! mv "$STAGED" "$TARGET"; then
+    mv "$BACKUP" "$TARGET" || true
+    rm -rf "$STAGED" || true
+    exit 1
+  fi
+  rm -rf "$BACKUP"
+else
+  mv "$STAGED" "$TARGET"
+fi
+print "$TARGET"
+
+# 检查另一处常见安装目录是否存在同名副本，避免两份应用签名不一致导致特权服务拒连。
+DEST_REAL="${DEST:A}"
+case "$DEST_REAL" in
+  /Applications) OTHER_DIR="$HOME/Applications" ;;
+  "$HOME/Applications") OTHER_DIR="/Applications" ;;
+  *) OTHER_DIR="" ;;
+esac
+if [[ -n "$OTHER_DIR" && -e "$OTHER_DIR/静态出口管理器个人版.app" ]]; then
+  print -u2 "提示：检测到另一份同名应用 $OTHER_DIR/静态出口管理器个人版.app，建议只保留一份以免服务签名不匹配。"
+fi

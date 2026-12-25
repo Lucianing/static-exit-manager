@@ -28,27 +28,311 @@ func serviceRegistrationStatus() -> String {
     return "enabled"
 }
 
-/// 经 macOS 管理员授权运行应用内的安装脚本。脚本以 root 读取这份应用的实际签名写入服务策略，
-/// 因此服务只接受当前用户与这份应用，换电脑、换用户或重新构建后都在本机重新安装即可。
+/// 检查系统中是否已存在特权网络服务的策略或程序文件，用于区分旧版服务不匹配与首次未安装。
+/// - Returns: 任一服务安装产物存在时为 true。
+func hasInstalledServiceArtifacts() -> Bool {
+    FileManager.default.fileExists(atPath: networkServiceRoot + "/policy.json")
+        || FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/" + networkServiceName)
+}
+
+/// 返回当前用户的独立版数据目录路径，供清理旧运行态与写入后台取消标记共用。
+/// - Returns: `~/Library/Application Support/StaticExitManager/standalone` 的目录 URL。
+func userStandaloneDataURL() -> URL {
+    FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/StaticExitManager/standalone", isDirectory: true)
+}
+
+/// 在特权服务安装成功后，以当前用户身份清理旧运行态与校验缓存，保留订阅、静态 IP、设置与备份。
+private func cleanStaleUserRuntimeState() {
+    let manager = FileManager.default
+    let standaloneDir = userStandaloneDataURL()
+    guard manager.fileExists(atPath: standaloneDir.path) else {
+        return
+    }
+
+    // 仅删除重装服务后必然失效的运行态与缓存文件，不动业务配置、备份目录及 flock 锁文件。
+    let fixedFiles = [
+        "pending.json",
+        "active.json",
+        "config-validation-cache.json",
+        "update-check.json"
+    ]
+    for name in fixedFiles {
+        try? manager.removeItem(at: standaloneDir.appendingPathComponent(name))
+    }
+
+    if let entries = try? manager.contentsOfDirectory(at: standaloneDir, includingPropertiesForKeys: nil) {
+        for entry in entries where entry.pathExtension == "cancel" {
+            try? manager.removeItem(at: entry)
+        }
+    }
+
+    let updatesDir = standaloneDir.appendingPathComponent("updates", isDirectory: true)
+    if let updates = try? manager.contentsOfDirectory(at: updatesDir, includingPropertiesForKeys: nil) {
+        for item in updates where item.pathExtension == "dmg" {
+            try? manager.removeItem(at: item)
+        }
+    }
+}
+
+/// 解析 `install.sh` 经 `stdout` 输出的旧应用副本清理摘要。
+/// - Parameter output: `osascript` 标准输出文本（兼容 AppleScript 的 `\r` 与 `\n` 换行）。
+/// - Returns: 成功移除的旧副本数量以及未能移除的旧副本路径列表。
+private func parseInstallSummary(_ output: String) -> (removedApps: Int, failedApps: [String]) {
+    var removedApps = 0
+    var failedApps: [String] = []
+
+    for rawLine in output.components(separatedBy: .newlines) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("removed_apps=") {
+            removedApps = Int(line.dropFirst("removed_apps=".count)) ?? 0
+            continue
+        }
+
+        if line.hasPrefix("failed_app=") {
+            let path = String(line.dropFirst("failed_app=".count))
+            if !path.isEmpty {
+                failedApps.append(path)
+            }
+        }
+    }
+
+    return (removedApps, failedApps)
+}
+
+/// 校验路径是否为真实目录或普通文件（拒绝符号链接）。
+/// - Parameters:
+///   - path: 待检查的文件系统路径。
+///   - directory: 为 true 时要求目录，为 false 时要求普通文件。
+/// - Returns: 路径存在、非符号链接且类型匹配时为 true。
+private func isRealPath(_ path: String, directory: Bool) -> Bool {
+    var info = stat()
+    guard lstat(path, &info) == 0 else {
+        return false
+    }
+
+    return (info.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG)
+}
+
+/// 列出属于当前用户且命令路径位于指定旧应用 `Contents/` 目录下的进程 PID。
+/// - Parameter contentsPrefix: 旧应用 `Contents/` 目录绝对路径前缀。
+/// - Returns: 匹配到的非当前进程 PID 列表。
+private func listUserBundlePIDs(contentsPrefix: String) -> [pid_t] {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/bin/ps")
+    task.arguments = ["-axww", "-o", "pid=,uid=,command="]
+    // 强制 UTF-8 locale，避免 C locale 下 ps 将中文应用路径转义为 M-... 导致漏匹配。
+    task.environment = ["LC_ALL": "en_US.UTF-8"]
+
+    let output = Pipe()
+    task.standardOutput = output
+    task.standardError = FileHandle.nullDevice
+    guard (try? task.run()) != nil else {
+        return []
+    }
+
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0,
+          let text = String(data: data, encoding: .utf8) else {
+        return []
+    }
+
+    let currentUID = getuid()
+    let currentPID = getpid()
+    var result: [pid_t] = []
+
+    for rawLine in text.split(whereSeparator: \.isNewline) {
+        let trimmed = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+        let pidPart = trimmed.prefix(while: { $0 >= "0" && $0 <= "9" })
+        guard let pid = pid_t(pidPart), pid != currentPID else {
+            continue
+        }
+
+        let afterPID = trimmed.dropFirst(pidPart.count).drop(while: { $0 == " " || $0 == "\t" })
+        let uidPart = afterPID.prefix(while: { $0 >= "0" && $0 <= "9" })
+        guard let uid = uid_t(uidPart), uid == currentUID else {
+            continue
+        }
+
+        let command = afterPID.dropFirst(uidPart.count).drop(while: { $0 == " " || $0 == "\t" })
+        if command.hasPrefix(contentsPrefix) {
+            result.append(pid)
+        }
+    }
+
+    return result
+}
+
+/// 以当前用户身份停止位于旧应用 `Contents/` 目录下的残留进程：先 `SIGTERM` 等 3 秒，再 `SIGKILL` 复核 2 秒。
+/// - Parameter contentsPrefix: 旧应用 `Contents/` 目录绝对路径前缀。
+private func stopUserBundleProcesses(contentsPrefix: String) {
+    var pids = listUserBundlePIDs(contentsPrefix: contentsPrefix)
+    guard !pids.isEmpty else {
+        return
+    }
+
+    for pid in pids {
+        kill(pid, SIGTERM)
+    }
+
+    for _ in 0..<12 {
+        pids = listUserBundlePIDs(contentsPrefix: contentsPrefix)
+        if pids.isEmpty {
+            return
+        }
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+
+    for pid in pids {
+        kill(pid, SIGKILL)
+    }
+
+    for _ in 0..<8 {
+        if listUserBundlePIDs(contentsPrefix: contentsPrefix).isEmpty {
+            return
+        }
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+}
+
+/// 以当前用户身份清理 `~/Applications` 中同 Bundle ID 的冲突旧应用副本，避免 root 跟随用户目录软链删除。
+/// - Returns: 本次成功移除的旧副本数量与删除失败的路径列表。
+private func cleanConflictingUserApps() -> (removedApps: Int, failedApps: [String]) {
+    let manager = FileManager.default
+    let currentAppReal = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+    let currentAppDir = URL(fileURLWithPath: currentAppReal).deletingLastPathComponent().path
+    let sysApps = URL(fileURLWithPath: "/Applications").resolvingSymlinksInPath().path
+    let userAppsPath = manager.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+
+    guard isRealPath(userAppsPath, directory: true) else {
+        return (0, [])
+    }
+
+    let userAppsReal = URL(fileURLWithPath: userAppsPath).resolvingSymlinksInPath().path
+    // 仅当当前包位于标准应用程序目录时才清理冲突副本，与 install.sh 保持同一边界。
+    guard currentAppDir == sysApps || currentAppDir == userAppsReal else {
+        return (0, [])
+    }
+
+    guard let entries = try? manager.contentsOfDirectory(atPath: userAppsReal) else {
+        return (0, [])
+    }
+
+    var removedApps = 0
+    var failedApps: [String] = []
+
+    for name in entries where name.hasSuffix(".app") {
+        let candPath = (userAppsReal as NSString).appendingPathComponent(name)
+        guard isRealPath(candPath, directory: true) else {
+            continue
+        }
+
+        let candReal = URL(fileURLWithPath: candPath).resolvingSymlinksInPath().path
+        if candReal == currentAppReal
+            || URL(fileURLWithPath: candReal).deletingLastPathComponent().path != userAppsReal {
+            continue
+        }
+
+        let plistPath = (candReal as NSString).appendingPathComponent("Contents/Info.plist")
+        guard isRealPath(plistPath, directory: false),
+              let plist = NSDictionary(contentsOfFile: plistPath),
+              plist["CFBundleIdentifier"] as? String == "local.staticexit.standalone" else {
+            continue
+        }
+
+        stopUserBundleProcesses(contentsPrefix: candReal + "/Contents/")
+        do {
+            try manager.removeItem(atPath: candReal)
+            if !manager.fileExists(atPath: candReal) {
+                removedApps += 1
+            } else {
+                failedApps.append(candReal)
+            }
+        } catch {
+            failedApps.append(candReal)
+        }
+    }
+
+    return (removedApps, failedApps)
+}
+
+/// 经 macOS 管理员授权运行应用内的安装脚本：停止旧服务、清理服务运行态与 `/Applications` 冲突旧副本，
+/// 再按当前应用签名写入服务策略，并在成功后以当前用户身份清理用户态旧运行文件与 `~/Applications` 旧副本。
+/// - Returns: 包含 `ok` 及 `message` 或 `error` 的结果字典。
 func registerNetworkService() -> [String: Any] {
     guard let script = Bundle.main.resourceURL?.appendingPathComponent("service/install.sh"),
           FileManager.default.fileExists(atPath: script.path) else {
         return ["ok": false, "error": "应用内缺少网络服务安装脚本，请重新安装完整应用。"]
     }
+
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     // 路径和 uid 以参数传入，经 quoted form 转义，避免拼接进 AppleScript 源码。
     task.arguments = ["-e", "on run argv",
                       "-e", "do shell script \"/bin/sh \" & quoted form of item 1 of argv & \" \" & quoted form of item 2 of argv & \" \" & item 3 of argv with prompt \"静态出口管理器需要安装网络服务。\" with administrator privileges",
                       "-e", "end run", script.path, Bundle.main.bundlePath, String(getuid())]
+
+    let output = Pipe()
     let errors = Pipe()
-    task.standardOutput = FileHandle.nullDevice
+    task.standardOutput = output
     task.standardError = errors
-    do { try task.run() } catch { return ["ok": false, "error": "无法请求管理员授权。"] }
-    let detail = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+
+    do {
+        try task.run()
+    } catch {
+        return ["ok": false, "error": "无法请求管理员授权。"]
+    }
+
+    // 并行读取 stdout 与 stderr，避免任一管道写满阻塞子进程退出。
+    let readers = DispatchGroup()
+    var stdoutData = Data()
+    var stderrData = Data()
+    readers.enter()
+    DispatchQueue.global(qos: .utility).async {
+        stdoutData = output.fileHandleForReading.readDataToEndOfFile()
+        readers.leave()
+    }
+    readers.enter()
+    DispatchQueue.global(qos: .utility).async {
+        stderrData = errors.fileHandleForReading.readDataToEndOfFile()
+        readers.leave()
+    }
+
     task.waitUntilExit()
-    if task.terminationStatus == 0 { return ["ok": true, "message": "网络服务已安装。"] }
-    if detail.contains("-128") { return ["ok": false, "error": "已取消安装网络服务。"] }
+    readers.wait()
+
+    let stdoutText = String(data: stdoutData, encoding: .utf8) ?? ""
+    let detail = String(data: stderrData, encoding: .utf8) ?? ""
+
+    if task.terminationStatus == 0 {
+        cleanStaleUserRuntimeState()
+
+        let rootSummary = parseInstallSummary(stdoutText)
+        let userSummary = cleanConflictingUserApps()
+        let removedApps = rootSummary.removedApps + userSummary.removedApps
+        let failedApps = rootSummary.failedApps + userSummary.failedApps
+
+        if !failedApps.isEmpty {
+            let paths = failedApps.joined(separator: "、")
+            return ["ok": true, "message": "网络服务已安装，旧运行态已清理；但未能移除旧应用副本：\(paths)，请手动删除以免签名冲突。"]
+        }
+
+        if removedApps > 0 {
+            return ["ok": true, "message": "网络服务已安装，旧服务与运行态已清理，并移除 \(removedApps) 个旧版应用副本。"]
+        }
+
+        return ["ok": true, "message": "网络服务已安装，旧服务与运行态已清理。"]
+    }
+
+    if detail.contains("-128") {
+        return ["ok": false, "error": "已取消安装网络服务。"]
+    }
+
+    if detail.contains("(66)") || detail.contains("old service") {
+        return ["ok": false, "error": "旧版本网络服务未能及时停止，请确认没有其他程序占用后重试。"]
+    }
+
     return ["ok": false, "error": "网络服务安装失败，请重试。"]
 }
 
@@ -56,7 +340,7 @@ func serviceRequest(_ request: [String: Any]) -> [String: Any] {
     let registration = serviceRegistrationStatus()
     guard registration == "enabled", let policy = installedPolicy(), let helperRequirement = policy["helper_requirement"] as? String else {
         if request["op"] as? String == "status" {
-            let exists = FileManager.default.fileExists(atPath: networkServiceRoot + "/policy.json") || FileManager.default.fileExists(atPath: "/Library/PrivilegedHelperTools/" + networkServiceName)
+            let exists = hasInstalledServiceArtifacts()
             return ["ok": true, "running": false, "tun": false, "state_known": !exists, "service_status": registration, "mixed_port": 17896,
                     "service_error": exists ? "已安装的服务与本应用版本不匹配，当前运行状态未知；请安装配套网络服务。" : ""]
         }

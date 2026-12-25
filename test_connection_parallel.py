@@ -397,7 +397,7 @@ class ConnectionParallelTests(unittest.TestCase):
             state['running'] = op == 'start'
             return {'ok': True, **state}
         with patch.object(b, 'validate_core'), patch.object(b, 'await_core'), patch.object(b, 'service_status', side_effect=lambda: dict(state)), patch.object(b, 'service', side_effect=service), patch.object(b, 'verify_connection', return_value=(self.expected, {'ip': self.expected})) as verify:
-            result = b.transaction({}, self.preferences, self.expected)
+            result = b.transaction({'rules': b.RULES}, self.preferences, self.expected)
         verify.assert_called_once_with(self.expected, deferred=True)
         self.assertIs(result['deferred_checks_pending'], True)
         self.assertEqual(result['ip'], self.expected)

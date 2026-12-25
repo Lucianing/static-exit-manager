@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -50,8 +51,10 @@ AUTO_PROXY_PREFIX = '__auto__:'
 AUTO_POOL_LIMIT = 256
 AUTO_GROUP_LIMIT = 90
 AUTO_RELAY_CAPABILITY = 'auto_relay_select_v1'
+NETWORK_RECOVERY_CAPABILITY = 'network_recovery_v1'
 AUTO_VERSION_KEYS = ('auto_generation', 'network_generation', 'selection_version')
 AUTO_PROBE_TIMEOUT_SECONDS = 110.0
+SILENT_VERIFY_TIMEOUT_SECONDS = 15.0
 BUILTIN_ROUTE_NAMES = frozenset({'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL'})
 MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024
 # 一次测完整个订阅：最多 256 个节点、同时 16 个探测，单节点 5 秒超时（实测可用节点均在 3.5 秒内）。
@@ -69,6 +72,10 @@ EXIT_LOCATION_TTL = 7 * 24 * 60 * 60
 EXIT_LOCATION_MAX_AGE = 30 * 24 * 60 * 60
 EXIT_LOCATION_RETRY_SECONDS = 5 * 60
 EXIT_LOCATION_CACHE_LIMIT = 64
+# 归属地请求在 TUN 开启时需经中转与静态出口，冷启动常超 5 秒；留足 11.5 秒避免误报暂不可用。
+EXIT_LOCATION_REQUEST_SECONDS = 11.5
+EXIT_LOCATION_TIMEOUT_SECONDS = 12
+BACKUP_KEEP_LIMIT = 30
 # 2：改用 ipinfo.io 作为主数据源，丢弃按 ipwho.is 注册地址得到的旧缓存。
 EXIT_LOCATION_CACHE_VERSION = 2
 # 两个数据源坐标相距不超过此距离时视为同一地点，沿用 ipwho.is 的中文地名。
@@ -189,17 +196,25 @@ def location_fields(value, address):
 
 
 def location_request(url):
-    # 只发送已实测的公网 IP；固定 HTTPS 地址，不跟随跳转，不携带本机代理凭据。
+    """向固定 HTTPS 归属地接口发起有界查询，不携带本机代理凭据。
+
+    :param url: 仅含已校验公网 IP 的固定 HTTPS 查询地址。
+    :return: 解析后的 JSON 字典对象。
+    """
+    # 不跟随跳转；curl 超时略短于 subprocess 超时，便于由 curl 自行收尾。
+    limit = str(EXIT_LOCATION_REQUEST_SECONDS)
     response = subprocess.run(
         ['/usr/bin/curl', '-q', '--silent', '--show-error', '--fail',
          '--proxy', '', '--noproxy', '*', '--proto', '=https',
-         '--connect-timeout', '5.5', '--max-time', '5.5', '--max-filesize', '16384', url],
-        capture_output=True, timeout=6)
+         '--connect-timeout', limit, '--max-time', limit, '--max-filesize', '16384', url],
+        capture_output=True, timeout=EXIT_LOCATION_TIMEOUT_SECONDS)
     if response.returncode or len(response.stdout) > 16384:
         raise ValueError('归属地查询暂不可用。')
+
     value = json.loads(response.stdout)
     if not isinstance(value, dict):
         raise ValueError('归属地查询暂不可用。')
+
     return value
 
 
@@ -376,15 +391,12 @@ def exit_timezone(address):
         return entry['timezone']
     url = 'https://ipwho.is/' + urllib.parse.quote(address, safe='') + '?fields=success,ip,timezone'
     try:
-        response = subprocess.run(
-            ['/usr/bin/curl', '-q', '--silent', '--show-error', '--fail',
-             '--proxy', '', '--noproxy', '*', '--proto', '=https',
-             '--connect-timeout', '5.5', '--max-time', '5.5', '--max-filesize', '16384', url],
-            capture_output=True, timeout=6)
-        value = json.loads(response.stdout) if not response.returncode else {}
+        # 复用归属地查询的 HTTPS 限制与冷启动超时，避免 TUN 刚接管时 5.5 秒误超时。
+        value = location_request(url)
     except (OSError, ValueError, subprocess.SubprocessError):
         value = {}
-    timezone = (value.get('timezone') or {}).get('id') if isinstance(value, dict) and value.get('success') is True and value.get('ip') == address else None
+
+    timezone = (value.get('timezone') or {}).get('id') if value.get('success') is True and value.get('ip') == address else None
     if not valid_timezone(timezone):
         raise RuntimeError('无法查询出口 IP 的时区，请稍后重试。')
     cleaned = {key: item for key, item in entries.items() if isinstance(item, dict)}
@@ -675,6 +687,29 @@ def notify_recheck_auto_relay():
         service('recheck_auto_relay')
     except (RuntimeError, OSError, ValueError):
         pass
+
+
+def service_supports_network_recovery(state):
+    """判断服务状态是否声明网络切换自动恢复能力。
+
+    :param state: 服务返回的状态或摘要字典。
+    :return: 声明 network_recovery_v1 时为真。
+    """
+    capabilities = state.get('capabilities')
+    return isinstance(capabilities, list) and NETWORK_RECOVERY_CAPABILITY in capabilities
+
+
+def service_link_ready(state, auto_mode):
+    """判断服务链路与自动选点状态是否均已就绪。
+
+    :param state: 服务返回的状态或摘要字典。
+    :param auto_mode: 当前是否处于自动选择中转模式。
+    :return: 运行中、链路为 ready 且 TUN 健康，且自动模式处于 ready 或 degraded 时为真。
+    """
+    return (bool(state.get('running'))
+            and state.get('link_state') == 'ready'
+            and bool(state.get('tun_healthy'))
+            and (not auto_mode or state.get('auto_relay_state') in ('ready', 'degraded')))
 
 
 def ensure_auto_relay_supported(state):
@@ -1310,6 +1345,29 @@ def read_node_delay_cache():
         return {}
 
 
+def prune_node_delay_cache(active_uids):
+    """按有效订阅集合裁剪节点测速缓存，清理已删除订阅的残留条目。
+
+    :param active_uids: 当前保留的订阅 UID 集合。
+    :return: 无。
+    """
+    cache_file = DATA / 'node-delays.json'
+    if not cache_file.exists():
+        return
+
+    try:
+        # 独立短锁只保护缓存文件读改写，与长耗时测速锁分离，避免删除订阅时被在途测速跳过。
+        descriptor = os.open(DATA / NODE_DELAY_CACHE_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(descriptor, 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            cache = read_node_delay_cache()
+            cleaned = {key: value for key, value in cache.items() if key in active_uids}
+            if len(cleaned) != len(cache):
+                put_json(cache_file, cleaned)
+    except OSError:
+        pass
+
+
 def valid_node_delay(result):
     if not isinstance(result, dict) or result.get('status') not in ('ok', 'timeout', 'error'):
         return False
@@ -1544,26 +1602,44 @@ def node_delays(uid, names):
     if latest_digests != digests:
         raise RuntimeError('检测期间订阅节点发生变化，请重新检测。')
     tested_at = now()
-    cache = read_node_delay_cache()
-    previous = cache.get(uid, {})
-    previous = previous if isinstance(previous, dict) else {}
-    records = {name: entry for name, entry in previous.items()
-               if isinstance(entry, dict) and entry.get('measurement_version') == NODE_DELAY_MEASUREMENT_VERSION and
-               entry.get('method') == NODE_DELAY_METHOD and
-               name in digests and entry.get('digest') == digests[name]}
     measured = {}
+    new_records = {}
     for entry in results:
         name = entry['name']
         public = {'status': entry['status'], 'tested_at': tested_at}
         if entry['status'] == 'ok':
             public['delay_ms'] = entry['delay_ms']
         measured[name] = public
-        records[name] = dict(public)
-        records[name]['digest'] = digests[name]
-        records[name]['measurement_version'] = NODE_DELAY_MEASUREMENT_VERSION
-        records[name]['method'] = NODE_DELAY_METHOD
-    cache[uid] = records
-    put_json(DATA / 'node-delays.json', cache)
+        new_records[name] = {
+            **public,
+            'digest': digests[name],
+            'measurement_version': NODE_DELAY_MEASUREMENT_VERSION,
+            'method': NODE_DELAY_METHOD,
+        }
+
+    # 用短锁串行化缓存文件读改写；若测速期间订阅已被删除，只裁剪旧条目、不再复活已删订阅。
+    cache_file = DATA / 'node-delays.json'
+    descriptor = os.open(DATA / NODE_DELAY_CACHE_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(descriptor, 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = read_node_delay_cache()
+        active_uids = {entry['uid'] for entry in subscriptions()}
+        cleaned = {key: value for key, value in cache.items() if key in active_uids}
+        if uid not in active_uids:
+            if cache_file.exists() and len(cleaned) != len(cache):
+                put_json(cache_file, cleaned)
+            return {'subscription_uid': uid, 'node_delays': measured}
+
+        previous = cleaned.get(uid, {})
+        previous = previous if isinstance(previous, dict) else {}
+        records = {name: entry for name, entry in previous.items()
+                   if isinstance(entry, dict) and entry.get('measurement_version') == NODE_DELAY_MEASUREMENT_VERSION and
+                   entry.get('method') == NODE_DELAY_METHOD and
+                   name in digests and entry.get('digest') == digests[name]}
+        records.update(new_records)
+        cleaned[uid] = records
+        put_json(cache_file, cleaned)
+
     return {'subscription_uid': uid, 'node_delays': measured}
 
 
@@ -1857,18 +1933,26 @@ FAKE_IP_NETWORK = ipaddress.ip_network('198.18.0.0/16')
 VERIFY_HEDGE_SECONDS = 4.0
 
 
-# 进程级取消：本进程的后台补充检测已被新的网络操作取代，在途 curl 立即回收且不再写诊断。
+# 进程级取消：本进程的后台任务（deferred_checks 与 silent_verify）已被新的网络操作取代，在途 curl 立即回收且不再写诊断。
 CANCEL_PROBES = threading.Event()
 DEFERRED_LOCK_FILE = 'deferred-checks.lock'
 DEFERRED_CANCEL_FILE = 'deferred-checks.cancel'
-# 会重启内核、重载配置或停止 TUN 的操作；开始前必须先中止上一次连接的后台补充检测。
-NETWORK_OPS = ('start', 'switch', 'stop', 'restore', 'select_subscription', 'update_subscription')
+SILENT_VERIFY_LOCK_FILE = 'silent-verify.lock'
+SILENT_VERIFY_CANCEL_FILE = 'silent-verify.cancel'
+# 会重启内核、重载配置或停止 TUN 的操作；开始前必须先中止 deferred_checks、silent_verify 与在途测速。
+NETWORK_OPS = (
+    'start', 'switch', 'stop', 'restore', 'select_subscription',
+    'update_subscription', 'set_global_static', 'set_whitelist',
+)
 NODE_DELAY_LOCK_FILE = 'node-delays.lock'
+NODE_DELAY_CACHE_LOCK_FILE = 'node-delays-cache.lock'
 NODE_DELAY_CANCEL_FILE = 'node-delays.cancel'
 # 不占操作锁、可被网络操作中止的后台任务：(锁文件, 取消标记, 已在运行时的提示, 被中止时的提示)。
 BACKGROUND_OPS = {
     'deferred_checks': (DEFERRED_LOCK_FILE, DEFERRED_CANCEL_FILE,
                         '上一次连接后检测仍在进行，已跳过本次。', '连接后检测已被新的网络操作取消。'),
+    'silent_verify': (SILENT_VERIFY_LOCK_FILE, SILENT_VERIFY_CANCEL_FILE,
+                      '自动连接检测正在进行，已跳过本次。', '自动连接检测已被新的网络操作取消。'),
     'node_delays': (NODE_DELAY_LOCK_FILE, NODE_DELAY_CANCEL_FILE,
                     '节点测速正在进行，请稍后。', '节点测速已被新的网络操作中止。'),
 }
@@ -2460,6 +2544,18 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
             await_core(config)
             # 关键路径只等 TUN 出口与 DNS 接管；代理端口与网页连通性由界面在连接后检测并提示。
             actual, system_check = verify_connection(expected, deferred=True)
+            if service_supports_network_recovery(applied):
+                latest = auto_relay_status()
+                if (not service_link_ready(latest, auto_mode=False)
+                        or not bool(latest.get('config_generation'))
+                        or type(latest.get('network_generation')) is not int
+                        or latest.get('config_generation') != applied.get('config_generation')
+                        or latest.get('network_generation') != applied.get('network_generation')):
+                    raise RuntimeError('验证期间网络或配置已变化，未能确认稳定出口。')
+                verified = {
+                    'config_generation': str(latest.get('config_generation') or ''),
+                    'network_generation': int(latest.get('network_generation') or 0),
+                }
 
         if commit is not None:
             commit()
@@ -2475,11 +2571,15 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
             next_settings.pop('active_auto_subscriptions', None)
             for key in AUTO_VERSION_KEYS:
                 next_settings.pop('verified_' + key, None)
+            if 'config_generation' in verified:
+                next_settings['verified_config_generation'] = verified['config_generation']
+                next_settings['verified_network_generation'] = verified['network_generation']
 
         put_json(DATA / 'active.json', config)
         put_json(DATA / 'settings.json', next_settings)
         write(DATA / 'last-backup', str(backup))
         (DATA / 'pending.json').unlink(missing_ok=True)
+        prune_backups()
         return {
             **verified,
             'ip': actual,
@@ -2524,6 +2624,14 @@ def connection_reply(result):
     current = status()
     # 保存配置、跟随时区期间仍可能换网，不能让事务的旧版本盖掉新状态。
     if 'auto_generation' in result and not auto_exit_matches(current, result, not current.get('configured_exit')):
+        return {**current, 'message': '配置已应用，线路已变化，请重新检测出口。'}
+
+    if ('auto_generation' not in result
+            and service_supports_network_recovery(current)
+            and 'config_generation' in result
+            and (not service_link_ready(current, auto_mode=False)
+                 or current.get('config_generation') != result.get('config_generation')
+                 or current.get('network_generation') != result.get('network_generation'))):
         return {**current, 'message': '配置已应用，线路已变化，请重新检测出口。'}
 
     return {**result, **current}
@@ -3048,12 +3156,46 @@ def refresh_subscription_usage(uid):
             'subscription_usage': public_subscription_usage(selected.get('usage')), 'message': message}
 
 
+def prune_backups():
+    """滚动裁剪历史配置备份目录，保留最近 BACKUP_KEEP_LIMIT 份及 last-backup 引用。
+
+    :return: 无。
+    """
+    backup_root = DATA / 'backups'
+    if not backup_root.is_dir():
+        return
+
+    try:
+        candidates = [entry for entry in backup_root.iterdir() if entry.is_dir() and not entry.is_symlink()]
+        if len(candidates) <= BACKUP_KEEP_LIMIT:
+            return
+
+        pointer = DATA / 'last-backup'
+        raw = pointer.read_text().strip() if pointer.exists() else ''
+        protected = Path(raw).resolve() if raw else None
+
+        # 按修改时间与目录名倒序保留最新备份；旧目录清理失败不影响已提交的网络事务。
+        ordered = sorted(candidates, key=lambda item: (item.stat().st_mtime, item.name), reverse=True)
+        for entry in ordered[BACKUP_KEEP_LIMIT:]:
+            if entry.resolve() == protected:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def delete_subscription(uid):
+    """删除指定订阅及其关联中转选项和测速缓存，保留订阅文件缓存供历史备份恢复。
+
+    :param uid: 待删除订阅的唯一标识。
+    :return: 更新后的状态字典及提示信息。
+    """
     require_settled()
     item = subscription(uid)
     preferences = settings(create=True)
     if preferences['current_subscription_uid'] == uid and known_service_status().get('running'):
         raise ValueError('请先停止独立服务或切换到其他订阅，再删除当前订阅。')
+
     entries = [entry for entry in subscriptions() if entry['uid'] != uid]
     put_json(DATA / 'subscriptions.json', entries)
     # 不删除版本缓存：历史备份仍可能引用它，恢复不能因此失效。
@@ -3061,6 +3203,8 @@ def delete_subscription(uid):
     if preferences['current_subscription_uid'] == uid:
         preferences['current_subscription_uid'] = entries[0]['uid'] if entries else ''
     put_json(DATA / 'settings.json', preferences)
+
+    prune_node_delay_cache({entry['uid'] for entry in entries})
     return {**status(), 'message': '订阅已从独立管理器删除。'}
 
 
@@ -3236,8 +3380,11 @@ def status():
             **summary,
             'active_auto_subscriptions': active_auto_subs,
             'auto_generation': str(state.get('auto_generation') or '') if running_auto else '',
-            'network_generation': state.get('network_generation') if running_auto else 0,
+            'config_generation': str(state.get('config_generation') or '') if running else '',
+            'network_generation': int(state.get('network_generation') or 0) if running else 0,
             'selection_version': int(state.get('selection_version') or 0) if running_auto else 0,
+            'link_state': str(state.get('link_state') or '') if running else 'inactive',
+            'tun_healthy': bool(state.get('tun_healthy')) if 'tun_healthy' in state else bool(state.get('tun')),
             'capabilities': state.get('capabilities') if isinstance(state.get('capabilities'), list) else [],
             'profiles': profiles(), 'selected_profile_id': preferences['selected_profile_id'], 'selected_id': preferences['selected_profile_id'],
             'migrated': bool(preferences.get('migrated_at')), 'global_static': bool(preferences.get('global_static')), 'direct_whitelist': preferences.get('direct_whitelist') or [],
@@ -3251,12 +3398,26 @@ def status():
 def verify():
     """重新实测出口与 TUN 路径。
 
-    :return: 同一线路的实测 IP、时间及自动选点版本。
+    :return: 同一线路的实测 IP、时间及代次/自动选点版本。
     """
     live_state = service_status()
     if not live_state.get('running'):
         raise RuntimeError('独立服务尚未启动，请先启动后检测出口。')
-    if not live_state.get('tun'):
+
+    # 恢复期间 tun 可能短暂为假，先按 link_state 给出恢复提示而非误报其他 VPN 冲突。
+    supports_recovery = service_supports_network_recovery(live_state)
+    link_state = str(live_state.get('link_state') or '') if supports_recovery else ''
+    if link_state == 'offline':
+        raise RuntimeError('当前无可用物理网络，连上网络后将自动恢复连接。')
+
+    if link_state == 'recovering':
+        raise RuntimeError('网络切换中，正在自动恢复连接，请稍候。')
+
+    if link_state == 'waiting':
+        notify_recheck_auto_relay()
+        raise RuntimeError('当前网络暂不可通，已触发重探，网络通畅后将自动恢复。')
+
+    if link_state == 'tun_conflict' or not live_state.get('tun'):
         raise RuntimeError('内核运行中，但整机 TUN 路由未生效；请停止后检查其他 VPN。')
 
     active_cfg = read_json(DATA / 'active.json', None)
@@ -3289,14 +3450,16 @@ def verify():
 
     verified = {}
     summary = {}
+    after_snap = {}
     if auto_mode:
         try:
             after_snap = auto_relay_status()
         except (RuntimeError, OSError, ValueError):
             after_snap = {}
 
-        # 即使仍选中同一节点，切换物理网络前后的验证结果也不能混用。
-        if not auto_exit_matches(after_snap, live_state, relay_only):
+        # 即使仍选中同一节点，切换物理网络或切入冲突态前后的验证结果也不能混用。
+        if ((supports_recovery and not service_link_ready(after_snap, auto_mode=True))
+                or not auto_exit_matches(after_snap, live_state, relay_only)):
             raise RuntimeError('检测期间中转线路已变化，请重新检测出口。')
 
         verified = {key: after_snap[key] for key in AUTO_VERSION_KEYS}
@@ -3304,12 +3467,209 @@ def verify():
 
         # 一并返回实测对应的最新活动线路摘要，避免前端受 5 秒心跳延迟误判版本或残留旧状态。
         summary = auto_summary_fields(after_snap, subscriptions(), preferences.get('active_auto_subscriptions'), running_auto=True)
+    elif supports_recovery:
+        try:
+            after_snap = auto_relay_status()
+        except (RuntimeError, OSError, ValueError):
+            raise RuntimeError('检测期间网络或配置已变化，请重新检测出口。') from None
+
+        # 手动模式下也核对链路就绪以及配置与物理网络代次完整且未变化。
+        if (not service_link_ready(after_snap, auto_mode=False)
+                or not bool(after_snap.get('config_generation'))
+                or type(after_snap.get('network_generation')) is not int
+                or after_snap.get('config_generation') != live_state.get('config_generation')
+                or after_snap.get('network_generation') != live_state.get('network_generation')):
+            raise RuntimeError('检测期间网络或配置已变化，请重新检测出口。')
+
+    generation_fields = {}
+    source_state = after_snap or live_state
+    if 'config_generation' in source_state:
+        config_generation = str(source_state.get('config_generation') or '')
+        preferences['verified_config_generation'] = config_generation
+        generation_fields['config_generation'] = config_generation
+
+    if 'network_generation' in source_state:
+        network_generation = int(source_state.get('network_generation') or 0)
+        preferences['verified_network_generation'] = network_generation
+        generation_fields['network_generation'] = network_generation
+
+    if 'link_state' in source_state:
+        generation_fields['link_state'] = str(source_state.get('link_state') or '')
+
+    if 'tun_healthy' in source_state:
+        generation_fields['tun_healthy'] = bool(source_state.get('tun_healthy'))
+
+    # 手动重检通过后一并刷新 tun 与 service_error，避免前端残留旧的路由冲突或等待态。
+    generation_fields['tun'] = bool(source_state.get('tun_healthy')) if 'tun_healthy' in source_state else bool(live_state.get('tun'))
+    generation_fields['service_error'] = ''
 
     preferences['last_verified_ip'] = address
     preferences['verified_at'] = now()
     put_json(DATA / 'settings.json', preferences)
-    return {**verified, **summary, 'ip': address, 'verified_at': preferences['verified_at'],
+    return {**verified, **generation_fields, **summary, 'ip': address, 'verified_at': preferences['verified_at'],
             'message': ('中转出口' if relay_only else '静态出口') + '与系统 TUN 路径验证完成。' + system_check.get('warning', '')}
+
+
+def _sync_silent_timezone(actual, snapshot, verified=None):
+    """静默核验释放锁后同步出口时区，写入前复核取消标记、开关状态与代次。
+
+    :param actual: 已核验的出口 IP。
+    :param snapshot: 核验通过时的服务快照，用于手动模式比对配置与网络代次。
+    :param verified: 自动模式传给服务核对的版本字段；手动模式为 None。
+    """
+    try:
+        timezone = exit_timezone(actual)
+        if CANCEL_PROBES.is_set() or not settings().get('sync_timezone'):
+            return
+
+        if verified is not None:
+            service('set_timezone', timezone=timezone, verified=verified)
+            return
+
+        # 手动模式下 Helper 的 set_timezone 不核对代次，需在写回前重新确认状态与开关未变化。
+        latest_state = auto_relay_status()
+        same_generation = (
+            bool(latest_state.get('running'))
+            and latest_state.get('config_generation') == snapshot.get('config_generation')
+            and latest_state.get('network_generation') == snapshot.get('network_generation')
+        )
+        if not same_generation or CANCEL_PROBES.is_set() or not settings().get('sync_timezone'):
+            return
+
+        service('set_timezone', timezone=timezone)
+    except (RuntimeError, ValueError, OSError):
+        # 时区同步失败不影响已落盘的出口核验结果。
+        pass
+
+
+def silent_verify():
+    """后台轻量静默核验出口 IP，并在非阻塞短锁下写回最新核验记录。
+
+    仅在链路已就绪时发起检测，避免在离线或恢复阶段堆积 curl 进程；
+    结果提交前复核代次与取消标记，不覆盖并发的用户操作。
+
+    :return: 包含 status、deferred_checks_pending 及成功时出口与代次信息的字典。
+    """
+    def _reply(payload):
+        """为静默核验返回字典统一附加 deferred_checks_pending 标记。"""
+        return {**payload, 'deferred_checks_pending': False}
+
+    try:
+        snap = auto_relay_status()
+    except (RuntimeError, OSError, ValueError):
+        return _reply({'status': 'not_ready', 'link_state': ''})
+
+    active_cfg = read_json(DATA / 'active.json', None)
+    auto_mode = bool(snap.get('auto_relay')) or is_auto_config(active_cfg)
+    relay_only = is_relay_only_config(active_cfg)
+    supports_recovery = service_supports_network_recovery(snap)
+
+    def is_ready(state, supports):
+        """按服务能力判定当前链路是否允许静默核验。"""
+        if supports:
+            return service_link_ready(state, auto_mode)
+
+        return bool(state.get('running')) and (not auto_mode or state.get('auto_relay_state') in ('ready', 'degraded'))
+
+    if not is_ready(snap, supports_recovery):
+        return _reply({'status': 'not_ready', 'link_state': str(snap.get('link_state') or '')})
+
+    preferences = settings()
+    profile = next((entry for entry in profiles() if entry['id'] == preferences['selected_profile_id']), {})
+    expected = '' if relay_only else profile.get('expected', '')
+
+    try:
+        actual, _system_check = verify_connection(
+            expected,
+            deferred=True,
+            deadline=time.monotonic() + SILENT_VERIFY_TIMEOUT_SECONDS,
+        )
+    except ProbeCancelled:
+        return _reply({'status': 'cancelled'})
+    except (RuntimeError, ValueError) as error:
+        if CANCEL_PROBES.is_set():
+            return _reply({'status': 'cancelled'})
+
+        if auto_mode and isinstance(error, RuntimeError):
+            notify_recheck_auto_relay()
+
+        return _reply({'status': 'failed', 'reason': str(error)})
+
+    try:
+        after = auto_relay_status()
+    except (RuntimeError, OSError, ValueError):
+        return _reply({'status': 'stale'})
+
+    if CANCEL_PROBES.is_set():
+        return _reply({'status': 'cancelled'})
+
+    after_supports_recovery = service_supports_network_recovery(after)
+    # 具备网络恢复能力的服务必须返回有效代次，避免 None == None 或空串误判通过。
+    has_valid_after_generation = (
+        not after_supports_recovery
+        or (bool(after.get('config_generation')) and type(after.get('network_generation')) is int)
+    )
+    same_generation = (
+        after_supports_recovery == supports_recovery
+        and is_ready(after, after_supports_recovery)
+        and has_valid_after_generation
+        and after.get('config_generation') == snap.get('config_generation')
+        and after.get('network_generation') == snap.get('network_generation')
+        and (not auto_mode or after.get('auto_generation') == snap.get('auto_generation'))
+        and (not (auto_mode and relay_only) or after.get('selection_version') == snap.get('selection_version'))
+    )
+    if not same_generation:
+        return _reply({'status': 'stale'})
+
+    verified_at = now()
+    config_generation = str(after.get('config_generation') or '')
+    network_generation = int(after.get('network_generation') or 0)
+    auto_generation = str(after.get('auto_generation') or '') if auto_mode else ''
+    selection_version = int(after.get('selection_version') or 0) if auto_mode else 0
+    verified = {key: after.get(key) for key in AUTO_VERSION_KEYS} if auto_mode else None
+
+    LIBRARY.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (LIBRARY / 'operation.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _reply({'status': 'cancelled'})
+
+        if CANCEL_PROBES.is_set():
+            return _reply({'status': 'cancelled'})
+
+        # 拿锁后重读最新设置，避免覆盖检测期间发生的用户偏好修改。
+        latest_preferences = settings()
+        previous_verified_ip = latest_preferences.get('last_verified_ip', '')
+        sync_timezone = bool(latest_preferences.get('sync_timezone'))
+        latest_preferences['last_verified_ip'] = actual
+        latest_preferences['verified_at'] = verified_at
+        latest_preferences['verified_config_generation'] = config_generation
+        latest_preferences['verified_network_generation'] = network_generation
+        if auto_mode:
+            latest_preferences['verified_auto_generation'] = auto_generation
+            latest_preferences['verified_selection_version'] = selection_version
+
+        put_json(DATA / 'settings.json', latest_preferences)
+        active_auto_subs = latest_preferences.get('active_auto_subscriptions') if auto_mode else {}
+
+    # 释放 operation.lock 后再执行时区查询与 XPC 设置，避免网络请求阻塞用户操作。
+    if sync_timezone and actual != previous_verified_ip and not CANCEL_PROBES.is_set():
+        _sync_silent_timezone(actual, after, verified if auto_mode else None)
+
+    summary = auto_summary_fields(after, subscriptions(), active_auto_subs, running_auto=True) if auto_mode else {}
+    return _reply({
+        'status': 'ok',
+        'ip': actual,
+        'verified_at': verified_at,
+        'config_generation': config_generation,
+        'network_generation': network_generation,
+        'selection_version': selection_version,
+        'auto_generation': auto_generation,
+        'link_state': str(after.get('link_state') or ''),
+        'tun_healthy': bool(after.get('tun_healthy')),
+        **summary,
+    })
 
 
 def deferred_proxy_check(verified):
@@ -3350,6 +3710,11 @@ def watch_cancel(path, started_ns):
 def cancel_deferred_checks(timeout=2.0):
     """新的网络操作开始前中止仍在运行的后台补充检测，并等待它退出后才改变路由。"""
     return cancel_background(DEFERRED_LOCK_FILE, DEFERRED_CANCEL_FILE, timeout)
+
+
+def cancel_silent_verify(timeout=1.5):
+    """新的网络操作开始前中止在途轻量静默核验，并短时等待其退出。"""
+    return cancel_background(SILENT_VERIFY_LOCK_FILE, SILENT_VERIFY_CANCEL_FILE, timeout)
 
 
 def cancel_node_delays():
@@ -3592,6 +3957,7 @@ def dispatch(request):
     if op == 'set_browser_language': return set_browser_language(bool(request.get('enabled')))
     if op == 'set_sync_timezone': return set_sync_timezone(bool(request.get('enabled')), request.get('ip', ''))
     if op == 'deferred_checks': return deferred_checks()
+    if op == 'silent_verify': return silent_verify()
     if op == 'prewarm': return prewarm(request.get('id'), request.get('relay'))
     if op == 'status': return status()
     if op == 'check_update': return check_update(bool(request.get('force')))
@@ -3646,7 +4012,11 @@ def main():
                 except (RuntimeError, ValueError) as error:
                     result = {'ok': False, 'error': str(error)}
                 if CANCEL_PROBES.is_set():
-                    result = {'ok': False, 'error': cancelled}
+                    # silent_verify 契约固定返回 ok=True；已落盘的 ok 结果不能被取消标记覆盖。
+                    if request.get('op') != 'silent_verify':
+                        result = {'ok': False, 'error': cancelled}
+                    elif not (result.get('ok') and result.get('status') == 'ok'):
+                        result = {'ok': True, 'status': 'cancelled', 'deferred_checks_pending': False}
             print(json.dumps(result, ensure_ascii=False))
             return
         if request.get('op') in ('exit_location', 'prewarm', 'check_update', 'download_update'):
@@ -3661,6 +4031,10 @@ def main():
             if request.get('op') in NETWORK_OPS:
                 cancel_node_delays()
                 cancel_deferred_checks()
+                cancel_silent_verify()
+            elif request.get('op') in ('verify', 'set_sync_timezone'):
+                # 手动重检与时区开关切换前先中止在途静默核验，避免并发写盘或反写已关闭的时区。
+                cancel_silent_verify()
             result = {'ok': True, **dispatch(request)}
     except (RuntimeError, ValueError) as error:
         result = {'ok': False, 'error': str(error)}
