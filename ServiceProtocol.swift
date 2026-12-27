@@ -2,9 +2,10 @@ import Foundation
 
 let networkServiceName = "local.staticexit.network"
 let networkServiceRoot = "/Library/Application Support/StaticExitManagerService"
-// 特权服务向客户端广播网络变化的 Darwin 通知名，以及网络切换自动恢复能力标识。
+// 特权服务向客户端广播网络变化的 Darwin 通知名，以及网络恢复与 TUN 路由排除能力标识。
 let networkStateChangedNotification = "local.staticexit.network.stateChanged"
 let networkRecoveryCapability = "network_recovery_v1"
+let tunRouteExcludeCapability = "tun_route_exclude_v1"
 
 @objc protocol StaticExitNetworkProtocol {
     func request(_ payload: Data, withReply reply: @escaping (Data) -> Void)

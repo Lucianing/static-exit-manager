@@ -289,6 +289,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     private var manualBackoffStep = 0
     private var manualBackoffTimer: DispatchSourceTimer?
     private var manualProbeCooldownUntil: TimeInterval = 0
+    private var unknownRetryStep = 0
 
     // 物理网络动态存储监听、防抖与睡眠唤醒漂移检测状态。
     private var dynamicStore: SCDynamicStore?
@@ -312,6 +313,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     private static let wakeDriftThreshold: TimeInterval = 5.0
     private static let tunBackoffSchedule: [TimeInterval] = [5, 10, 20, 40, 60]
     private static let manualBackoffSchedule: [TimeInterval] = [2, 5, 10, 20, 40, 60]
+    private static let unknownRetrySchedule: [TimeInterval] = [5, 15, 30, 60]
     private static let maxLogLineBytes = 16_384
 
     init(policy: [String: Any], requirement: String) {
@@ -533,7 +535,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         var value: [String: Any] = [
             "running": child > 0, "tun": routed, "state_known": true, "service_status": "enabled", "mixed_port": 17896,
             "pid": Int(child), "service_pid": Int(getpid()), "timezone": timezoneOverride ?? "",
-            "capabilities": [autoRelayCapability, networkRecoveryCapability],
+            "capabilities": [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability],
             "service_error": serviceError
         ]
         for (key, item) in currentAutoRelaySnapshot().summaryFields() {
@@ -553,7 +555,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         value["running"] = current.running
         value["state_known"] = true
         value["service_status"] = "enabled"
-        value["capabilities"] = [autoRelayCapability, networkRecoveryCapability]
+        value["capabilities"] = [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability]
         return value
     }
 
@@ -817,6 +819,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         tunHealAttempts = 0
         tunBackoffStep = 0
         manualBackoffStep = 0
+        unknownRetryStep = 0
         resetUnavailableBackoffState()
 
         if resetToInactive {
@@ -1059,6 +1062,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         tunHealAttempts = 0
         tunBackoffStep = 0
         manualBackoffStep = 0
+        unknownRetryStep = 0
         linkState = .recovering
         if isAuto {
             autoState = .probing
@@ -1100,6 +1104,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         tunHealAttempts = 0
         tunBackoffStep = 0
         manualBackoffStep = 0
+        unknownRetryStep = 0
         linkState = .recovering
         if activePlan != nil {
             autoState = .probing
@@ -1574,7 +1579,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             return
         }
 
-        // 切入探测态对外暴露重选进度，确认新目标前不改内核当前选择。
+        // 手动重探立即执行，若结果仍无法确认，沿用当前网络代次的退避进度。
         resetUnavailableBackoffState()
         autoState = .probing
         activeDelayMs = nil
@@ -1652,21 +1657,36 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 linkState = .waiting
             }
             syncSnapshot()
-            scheduleKeepaliveTimer(configGen: configGeneration, netGen: networkGeneration)
+            scheduleUnknownRetry(configGen: configGeneration, netGen: networkGeneration)
             return false
         }
     }
 
-    /// 安排 60 秒后仅对当前活动节点做单点保活，不遍历其余候选。
-    private func scheduleKeepaliveTimer(configGen: Int, netGen: Int) {
+    /// 安排 `keepaliveTimer` 触发单点保活或 `unknown` 状态退避复测。
+    /// - Parameters:
+    ///   - configGen: 定时器绑定的配置代次。
+    ///   - netGen: 定时器绑定的物理网络代次。
+    ///   - delay: 距下次触发的秒数，默认使用 60 秒稳态保活间隔。
+    private func scheduleKeepaliveTimer(configGen: Int, netGen: Int, delay: TimeInterval = keepaliveInterval) {
         cancelKeepaliveTimer()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + Self.keepaliveInterval)
+        timer.schedule(deadline: .now() + delay)
         timer.setEventHandler { [weak self] in
             self?.runKeepaliveTick(configGen: configGen, netGen: netGen)
         }
         timer.resume()
         keepaliveTimer = timer
+    }
+
+    /// 安排 `unknown` 状态的短退避复测（5s → 15s → 30s → 60s），避免偶发控制口超时让界面停在待确认 60 秒。
+    /// - Parameters:
+    ///   - configGen: 定时器绑定的配置代次。
+    ///   - netGen: 定时器绑定的物理网络代次。
+    private func scheduleUnknownRetry(configGen: Int, netGen: Int) {
+        let index = min(unknownRetryStep, Self.unknownRetrySchedule.count - 1)
+        let delay = Self.unknownRetrySchedule[index]
+        unknownRetryStep = min(unknownRetryStep + 1, Self.unknownRetrySchedule.count - 1)
+        scheduleKeepaliveTimer(configGen: configGen, netGen: netGen, delay: delay)
     }
 
     private func cancelKeepaliveTimer() {
@@ -1766,6 +1786,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     // 只要当前节点在 1...5000 ms 内可用即保留，仅刷新延迟和状态，不递增 selection_version。
                     self.activeDelayMs = delay
                     self.autoState = delay <= autoDelayThresholdMilliseconds ? .ready : .degraded
+                    self.unknownRetryStep = 0
                     if respectCooldown {
                         self.logWarningCooldownUntil = ProcessInfo.processInfo.systemUptime + Self.logWarningCooldown
                     }
@@ -1773,7 +1794,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     self.scheduleKeepaliveTimer(configGen: expectedGen, netGen: expectedNetGen)
 
                 case .failed:
-                    // 当前节点已明确返回 503/504，扫池期间对外切为探测中，避免继续标绿并触发误验证。
+                    // 当前节点返回 503/504 只触发重选。整池仍可能是 unknown，此时不能把退避重置到 5 秒。
                     self.autoState = .probing
                     self.activeDelayMs = nil
                     self.syncSnapshot()
@@ -1787,13 +1808,13 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     )
 
                 case .unknown:
-                    // 控制异常或本机 curl 超时不直接切 REJECT，保留当前线路并延后继续单点复测。
+                    // 控制异常或本机 curl 超时不直接切 REJECT，保留当前线路并按短退避继续单点复测。
                     self.autoState = .unknown
                     if respectCooldown {
                         self.logWarningCooldownUntil = ProcessInfo.processInfo.systemUptime + Self.logWarningCooldown
                     }
                     self.syncSnapshot()
-                    self.scheduleKeepaliveTimer(configGen: expectedGen, netGen: expectedNetGen)
+                    self.scheduleUnknownRetry(configGen: expectedGen, netGen: expectedNetGen)
                 }
             }
         }
@@ -2062,13 +2083,13 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 }
 
                 if endedUnknown {
-                    // 暴露 unknown 供首次启动回滚，同时始终安排保活重探，防止非等待回滚永久停在 REJECT。
+                    // 暴露 unknown 供首次启动回滚，同时按短退避重探，防止非等待回滚永久停在 REJECT。
                     self.autoState = .unknown
                     if !self.networkConfirmedOnCurrentGen && self.currentHasPhysicalIPv4() {
                         self.linkState = .waiting
                     }
                     self.syncSnapshot()
-                    self.scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+                    self.scheduleUnknownRetry(configGen: configGen, netGen: netGen)
                 }
             }
         }
@@ -2273,18 +2294,19 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             tunHealthy = true
             pendingPrimarySearch = false
             needsControlSync = false
+            unknownRetryStep = 0
             resetUnavailableBackoffState()
             syncSnapshot()
             scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
         } catch {
-            // 写入超时可能已在内核生效，标记待同步并暴露 unknown，下一轮先读取真实状态。
+            // 写入超时可能已在内核生效，标记待同步并暴露 unknown，下一轮按短退避先读取真实状态。
             autoState = .unknown
             if !networkConfirmedOnCurrentGen {
                 linkState = .waiting
             }
             needsControlSync = true
             syncSnapshot()
-            scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+            scheduleUnknownRetry(configGen: configGen, netGen: netGen)
         }
     }
 
@@ -2330,19 +2352,20 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             }
             pendingPrimarySearch = false
             needsControlSync = false
+            unknownRetryStep = 0
             resetUnavailableBackoffState()
             cancelKeepaliveTimer()
             syncSnapshot()
             scheduleUnavailableBackoff(configGen: configGen, netGen: netGen)
         } catch {
-            // 阻断写入失败绝不声称 unavailable，暴露 unknown 待下一轮复核。
+            // 阻断写入失败绝不声称 unavailable，暴露 unknown 待下一轮短退避复核。
             autoState = .unknown
             if !networkConfirmedOnCurrentGen {
                 linkState = .waiting
             }
             needsControlSync = true
             syncSnapshot()
-            scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+            scheduleUnknownRetry(configGen: configGen, netGen: netGen)
         }
     }
 

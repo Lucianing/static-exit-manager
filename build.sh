@@ -6,6 +6,47 @@ cd "$(dirname "$0")"
 VERSION=0.3.22
 BUILD=27
 DEST="${1:-/Applications}"
+POLICY="/Library/Application Support/StaticExitManagerService/policy.json"
+
+# 检查参数指定的应用目录是否仍在使用。返回非零时保留原包和运行中的进程。
+require_idle_install_target() {
+  setopt localoptions pipefail
+  local target="$1" usage
+  [[ -e "$target" ]] || return 0
+
+  # 同时检查界面、包内后台进程和独立服务的专属内核。仅读取进程路径，不唤醒服务。
+  if ! usage=$(LC_ALL=en_US.UTF-8 /bin/ps -axww -o comm= |
+    TARGET="${target:a}/Contents/" REAL_TARGET="${target:A}/Contents/" LC_ALL=en_US.UTF-8 /usr/bin/awk '
+      index($0, ENVIRON["TARGET"]) == 1 || index($0, ENVIRON["REAL_TARGET"]) == 1 { app = 1 }
+      $0 == "/Library/Application Support/StaticExitManagerService/mihomo" { core = 1 }
+      END { if (app) print "app"; else if (core) print "core" }
+    '); then
+    print -u2 "无法确认应用是否在使用，已取消覆盖。可指定新的目录单独构建。"
+    return 1
+  fi
+
+  if [[ "$usage" == app ]]; then
+    print -u2 "目标应用或后台操作仍在运行，已取消覆盖。请保存编辑并退出应用，或指定新的构建目录。"
+    return 1
+  fi
+
+  if [[ "$usage" == core ]]; then
+    # 允许覆盖与运行中服务无关的构建副本。签名要求沿用 install.sh 写入策略的原文。
+    local installed_req target_req
+    installed_req=$(/usr/bin/plutil -extract client_requirement raw -o - "$POLICY" 2>/dev/null || true)
+    target_req=$(/usr/bin/codesign -d -r- "$target" 2>&1 | /usr/bin/sed -n 's/^#* *designated => //p' || true)
+    if [[ -n "$installed_req" && -n "$target_req" && "$target_req" != "$installed_req" ]]; then
+      return 0
+    fi
+
+    print -u2 "独立网络服务仍在使用内核，替换应用可能失去连接控制。已保留原包和连接，请指定新的构建目录。"
+    return 1
+  fi
+}
+
+TARGET="$DEST/静态出口管理器个人版.app"
+require_idle_install_target "$TARGET" || exit 1
+
 # 编译前先检查目标目录可写性，避免非管理员跑完全部构建后才在安装阶段报错。
 CHECK_DIR="${DEST:A}"
 while [[ ! -e "$CHECK_DIR" && "$CHECK_DIR" != "/" ]]; do
@@ -82,15 +123,18 @@ find "$RES" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -u+x \) -print0 
   if file -b "$file" | grep -q '^Mach-O'; then codesign --force --sign - "$file"; fi
 done
 codesign --force --sign - "$APP"
+
 mkdir -p "$DEST"
-TARGET="$DEST/静态出口管理器个人版.app"
 STAGED="$DEST/.静态出口管理器个人版.app.new"
 BACKUP="$DEST/.静态出口管理器个人版.app.old"
 rm -rf "$STAGED" "$BACKUP"
 ditto --norsrc --noextattr --noqtn "$APP" "$STAGED"
 codesign --verify --deep --strict "$STAGED"
-# 验签通过后再原子替换已有应用，防止拷贝中途失败留下损坏或缺失的安装包。
+
+# 编译期间可能重新打开应用或发起连接，在移动旧包前再核对一次。
 if [[ -e "$TARGET" ]]; then
+  # zsh 在函数内因 errexit 退出时会跳过外层 EXIT 清理，显式退出以移除暂存包。
+  require_idle_install_target "$TARGET" || exit 1
   mv "$TARGET" "$BACKUP"
   if ! mv "$STAGED" "$TARGET"; then
     mv "$BACKUP" "$TARGET" || true
@@ -98,6 +142,14 @@ if [[ -e "$TARGET" ]]; then
     exit 1
   fi
   rm -rf "$BACKUP"
+
+  # 网络服务按客户端签名授权，覆盖旧包后提示用户在下次连接前更新服务。
+  if [[ -f "$POLICY" ]]; then
+    CLIENT_REQ=$(/usr/bin/plutil -extract client_requirement raw -o - "$POLICY" 2>/dev/null || true)
+    if [[ -n "$CLIENT_REQ" ]] && ! /usr/bin/codesign --verify --test-requirement "=$CLIENT_REQ" "$TARGET" 2>/dev/null; then
+      print -u2 "新版应用与已安装服务的客户端签名不匹配，使用新版前请在应用中更新网络服务。"
+    fi
+  fi
 else
   mv "$STAGED" "$TARGET"
 fi

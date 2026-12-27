@@ -77,10 +77,25 @@ func whitelistDomain(_ rule: String) -> String? {
     return ""
 }
 
-/// 热重载不会断开已建立的连接：分流规则变化时需要断开旧连接，浏览器复用的直连或代理通道才会按新规则重建。
+/// 热重载不会断开已建立的连接：分流规则或 TUN 路由排除变化时需要断开旧连接，使新连接按最新规则与路由重建。
+/// - Parameters:
+///   - previous: 上一次运行的受限内核配置，首次启动为 nil
+///   - next: 即将应用的受限内核配置
+/// - Returns: 规则或 `tun.route-exclude-address` 发生变化时返回 true
 func shouldCloseConnections(previous: [String: Any]?, next: [String: Any]) -> Bool {
-    guard let before = previous?["rules"] as? [String], let after = next["rules"] as? [String] else { return false }
-    return before != after
+    guard let previous,
+          let beforeRules = previous["rules"] as? [String],
+          let afterRules = next["rules"] as? [String] else {
+        return false
+    }
+
+    if beforeRules != afterRules {
+        return true
+    }
+
+    let beforeExclude = (previous["tun"] as? [String: Any])?["route-exclude-address"] as? [String] ?? []
+    let afterExclude = (next["tun"] as? [String: Any])?["route-exclude-address"] as? [String] ?? []
+    return beforeExclude != afterExclude
 }
 
 /// 拆出白名单规则与其余规则；其余部分必须正好是三种固定模式之一。
@@ -142,6 +157,196 @@ let autoGroupLimit = 90
 let autoMaxGroupsPerPool = 3
 let autoDelayThresholdMilliseconds = 100
 let autoRelayCapability = "auto_relay_select_v1"
+
+// 内置私网绕过基线（始终生效，让私网与企业 VPN 路由直接在内核态脱离 utun78）。
+let builtInRouteExcludeAddresses = [
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16"
+]
+let routeExcludeCustomLimit = 32
+let routeExcludeMinPrefix = 8
+
+// 禁止与用户绕过网段重叠的保留及探测地址，避免破坏 fake-ip DNS 或 TUN 存活检测。
+private let reservedRouteExcludeCIDRs = [
+    "0.0.0.0/8",
+    "127.0.0.0/8",
+    "198.18.0.0/16",
+    "1.1.1.1/32",
+    "1.0.0.1/32",
+    "224.0.0.0/4",
+    "240.0.0.0/4"
+]
+
+/// 规范化后的 IPv4 闭区间，用于保留段重叠检查与按最小前缀 /8 折叠合并。
+private struct IPv4Range: Equatable {
+    let start: UInt32
+    let end: UInt32
+}
+
+/// 严格解析规范 IPv4 CIDR（主机位全为 0、掩码在 `minPrefix...32` 内），拒绝非规范写法与 IPv6。
+/// - Parameters:
+///   - value: 待解析的 CIDR 字符串
+///   - minPrefix: 允许的最小前缀长度，默认使用用户输入下限 `/8`
+/// - Returns: 合法时返回对应 IPv4 闭区间，否则返回 nil
+private func parseStrictIPv4CIDR(_ value: String, minPrefix: Int = routeExcludeMinPrefix) -> IPv4Range? {
+    guard value.utf8.count <= 18 else {
+        return nil
+    }
+
+    let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count == 2 else {
+        return nil
+    }
+
+    let address = String(parts[0])
+    let prefixText = String(parts[1])
+    guard !prefixText.isEmpty,
+          prefixText.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+          !(prefixText.count > 1 && prefixText.hasPrefix("0")),
+          let prefix = Int(prefixText),
+          (minPrefix...32).contains(prefix) else {
+        return nil
+    }
+
+    // 逐段限制纯十进制无前导零，避免不同平台解析器接受八进制或缩写 IPv4。
+    let octets = address.split(separator: ".", omittingEmptySubsequences: false)
+    guard octets.count == 4,
+          octets.allSatisfy({ part in
+              (1...3).contains(part.count)
+                  && part.allSatisfy({ $0 >= "0" && $0 <= "9" })
+                  && !(part.count > 1 && part.hasPrefix("0"))
+          }) else {
+        return nil
+    }
+
+    var addr = in_addr()
+    guard address.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else {
+        return nil
+    }
+
+    let ip = UInt32(bigEndian: addr.s_addr)
+    let mask: UInt32 = prefix == 32 ? UInt32.max : (UInt32.max << UInt32(32 - prefix))
+    guard (ip & ~mask) == 0 else {
+        return nil
+    }
+
+    return IPv4Range(start: ip, end: ip | ~mask)
+}
+
+/// 将主机序 IPv4 网络号与前缀长度格式化为标准 CIDR 字符串。
+/// - Parameters:
+///   - network: 主机序 IPv4 网络地址
+///   - prefix: 掩码长度（8...32）
+/// - Returns: 点分十进制 CIDR 字符串
+private func formatIPv4CIDR(network: UInt32, prefix: Int) -> String {
+    let b1 = (network >> 24) & 0xFF
+    let b2 = (network >> 16) & 0xFF
+    let b3 = (network >> 8) & 0xFF
+    let b4 = network & 0xFF
+    return "\(b1).\(b2).\(b3).\(b4)/\(prefix)"
+}
+
+/// 合并重叠与相邻 IPv4 区间，并按最小前缀 /8 重拆为升序标准 CIDR 列表。
+/// - Parameter ranges: 已通过前置校验的 IPv4 闭区间数组
+/// - Returns: 合并折叠且单块不宽于 /8 的升序 CIDR 数组
+private func collapseIPv4RangesMinPrefix8(_ ranges: [IPv4Range]) -> [String] {
+    guard !ranges.isEmpty else {
+        return []
+    }
+
+    let sorted = ranges.sorted { lhs, rhs in
+        lhs.start != rhs.start ? lhs.start < rhs.start : lhs.end < rhs.end
+    }
+
+    var merged: [IPv4Range] = []
+    for item in sorted {
+        if let last = merged.last, UInt64(last.end) + 1 >= UInt64(item.start) {
+            merged[merged.count - 1] = IPv4Range(start: last.start, end: max(last.end, item.end))
+            continue
+        }
+
+        merged.append(item)
+    }
+
+    // 限制最大主机位为 24（即 /8），防止邻接私网或连续 /8 合并出宽于 /8 的网段绕过上限。
+    let maxAllowedHostBits = 32 - routeExcludeMinPrefix
+    var output: [String] = []
+    for interval in merged {
+        var cursor = UInt64(interval.start)
+        let limit = UInt64(interval.end)
+
+        while cursor <= limit {
+            let remaining = limit - cursor + 1
+            let alignBits = cursor == 0 ? 32 : cursor.trailingZeroBitCount
+            var hostBits = min(maxAllowedHostBits, alignBits)
+
+            while hostBits > 0 && (UInt64(1) << UInt64(hostBits)) > remaining {
+                hostBits -= 1
+            }
+
+            output.append(formatIPv4CIDR(network: UInt32(cursor), prefix: 32 - hostBits))
+            cursor += UInt64(1) << UInt64(hostBits)
+        }
+    }
+
+    return output
+}
+
+// 预解析内置与保留区间，避免每次校验重复解析；保留段包含 /4 组播与未来保留网段，需放宽 minPrefix 至 4。
+private let builtInRouteExcludeRanges: [IPv4Range] = {
+    let ranges = builtInRouteExcludeAddresses.compactMap { parseStrictIPv4CIDR($0) }
+    precondition(ranges.count == builtInRouteExcludeAddresses.count)
+    return ranges
+}()
+
+private let reservedRouteExcludeRanges: [IPv4Range] = {
+    let ranges = reservedRouteExcludeCIDRs.compactMap { parseStrictIPv4CIDR($0, minPrefix: 4) }
+    precondition(ranges.count == reservedRouteExcludeCIDRs.count)
+    return ranges
+}()
+
+/// 校验并重建内核 `tun.route-exclude-address` 列表，始终包含内置私网基线。
+/// - Parameter raw: 客户端传入的 `tun["route-exclude-address"]` 原始值；缺省时返回内置基线
+/// - Returns: 通过保留段校验并按最小前缀 /8 折叠后的确定性 CIDR 数组
+func validatedRouteExcludeAddresses(_ raw: Any?) throws -> [String] {
+    guard let raw else {
+        return builtInRouteExcludeAddresses
+    }
+
+    let maxInputCount = builtInRouteExcludeAddresses.count + routeExcludeCustomLimit
+    guard let entries = raw as? [String], entries.count <= maxInputCount else {
+        throw policyFailure("绕过 TUN 网段格式无效或超出数量限制。")
+    }
+
+    var customRanges: [IPv4Range] = []
+
+    for entry in entries {
+        guard let range = parseStrictIPv4CIDR(entry) else {
+            throw policyFailure("绕过 TUN 网段仅支持规范 IPv4 CIDR（掩码 /8 至 /32）：\(entry)")
+        }
+
+        if reservedRouteExcludeRanges.contains(where: { range.start <= $0.end && $0.start <= range.end }) {
+            throw policyFailure("绕过 TUN 网段不能与系统保留或探测网段重叠：\(entry)")
+        }
+
+        // 完全落入内置私网基线的条目直接吸收，不计入自定义公网额度。
+        if builtInRouteExcludeRanges.contains(where: { range.start >= $0.start && range.end <= $0.end }) {
+            continue
+        }
+
+        customRanges.append(range)
+    }
+
+    let collapsedCustom = collapseIPv4RangesMinPrefix8(customRanges)
+    guard collapsedCustom.count <= routeExcludeCustomLimit else {
+        throw policyFailure("自定义绕过 TUN 网段最多支持 \(routeExcludeCustomLimit) 条。")
+    }
+
+    return collapseIPv4RangesMinPrefix8(builtInRouteExcludeRanges + customRanges)
+}
 
 private let builtInRouteNames: Set<String> = [
     "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"
@@ -665,6 +870,9 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
     // 白名单域名用国内 DNS 直连解析，与直连出口一致。
     for domain in whitelistDomains { policy["+." + domain] = ["https://223.5.5.5/dns-query#DIRECT"] }
     dns["nameserver-policy"] = policy.isEmpty ? nil : policy
+    // 仅采信经强校验重建的 route-exclude-address，其余 TUN 字段继续由特权服务硬编码锁死。
+    let rawRouteExclude = (input["tun"] as? [String: Any])?["route-exclude-address"]
+    let routeExclude = try validatedRouteExcludeAddresses(rawRouteExclude)
     // 白名单含应用时才按连接查找进程。
     let findProcess = whitelist.contains { whitelistAppPath($0) != nil } ? "strict" : "off"
     let finalConfig: [String: Any] = [
@@ -674,7 +882,8 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
         "log-level": "silent", "profile": ["store-selected": false, "store-fake-ip": false],
         "tun": ["enable": true, "device": "utun78", "stack": "mixed", "auto-route": true,
                 // macOS 默认不注册系统 DNS；显式使用临时 resolver，避免浏览器继续查询局域网 DNS。
-                "auto-detect-interface": true, "strict-route": true, "dns-hijack": ["any:53", "tcp://any:53"], "dns-mode": "native"] as [String: Any],
+                "auto-detect-interface": true, "strict-route": true, "dns-hijack": ["any:53", "tcp://any:53"], "dns-mode": "native",
+                "route-exclude-address": routeExclude] as [String: Any],
         "dns": dns, "proxies": normalized, "proxy-groups": groups,
         "rules": {
             var output = relayOnly ? relayOnlyRules : (globalStatic ? globalStaticRules : staticExitRules)

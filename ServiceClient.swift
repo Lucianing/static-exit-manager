@@ -3,6 +3,66 @@ import AppKit
 import Security
 import Darwin
 
+private struct ExecutableFileIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+}
+
+/// 读取指定路径的设备号与 inode，用于判断磁盘上的应用二进制是否被原地替换或移除。
+/// - Parameter path: 待检查的可执行文件绝对路径。
+/// - Returns: 文件存在时返回其设备号与 inode，否则返回 nil。
+private func executableFileIdentity(at path: String) -> ExecutableFileIdentity? {
+    var info = stat()
+    guard stat(path, &info) == 0 else {
+        return nil
+    }
+
+    return ExecutableFileIdentity(device: info.st_dev, inode: info.st_ino)
+}
+
+private let launchExecutableIdentity = Bundle.main.executablePath.flatMap(executableFileIdentity)
+
+/// 检查当前应用包在磁盘上的可执行文件是否已被原地替换或移除。
+/// - Returns: 启动后磁盘文件身份与启动时不一致，或目标可执行文件已不存在时为 true。
+func isRunningReplacedAppBundle() -> Bool {
+    guard let initial = launchExecutableIdentity,
+          let path = Bundle.main.executablePath else {
+        return false
+    }
+
+    return executableFileIdentity(at: path) != initial
+}
+
+/// 在当前进程退出后重新打开磁盘上的应用包，不停止后台网络服务与当前连接。
+/// - Returns: 重启守护子进程成功启动时为 true；磁盘上应用包不存在或启动失败时为 false。
+func scheduleAppRelaunch() -> Bool {
+    let bundlePath = Bundle.main.bundlePath
+    guard FileManager.default.fileExists(atPath: bundlePath) else {
+        return false
+    }
+
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/bin/sh")
+    // 等旧进程完全退出后再执行 open，避免 macOS 复用尚未退出的旧实例。
+    task.arguments = [
+        "-c",
+        "pid=\"$1\"; app=\"$2\"; i=0; while /bin/kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1)); done; exec /usr/bin/open \"$app\"",
+        "_",
+        String(ProcessInfo.processInfo.processIdentifier),
+        bundlePath
+    ]
+    task.standardInput = FileHandle.nullDevice
+    task.standardOutput = FileHandle.nullDevice
+    task.standardError = FileHandle.nullDevice
+
+    do {
+        try task.run()
+        return true
+    } catch {
+        return false
+    }
+}
+
 private func installedPolicy() -> [String: Any]? {
     let url = URL(fileURLWithPath: networkServiceRoot).appendingPathComponent("policy.json")
     for path in ["/Library", "/Library/Application Support", networkServiceRoot, url.path] {

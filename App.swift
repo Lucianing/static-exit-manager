@@ -433,17 +433,32 @@ struct VerifiedExitKey: Equatable {
     @Published var syncTimezone = false
     /// 直连白名单：命中的域名与 IP 不经静态 IP 和中转节点，三种模式下都生效。
     @Published var directWhitelist: [String] = []
+    /// 内置默认绕过 TUN 的私网基线，始终生效。
+    @Published var routeExcludeBuiltin: [String] = [
+        "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"
+    ]
+    /// 用户自定义的绕过 TUN 公网网段（已按最小前缀 /8 折叠）。
+    @Published var routeExcludeCustom: [String] = []
+    @Published var routeExcludeLimit = 32
+    @Published var routeExcludePath = ""
+    @Published var routeExcludeError = ""
+    /// 仅供本次保存回调读取，未生效的草稿错误不写入磁盘配置摘要或连接状态。
+    private(set) var routeExcludeSaveError: String?
+    @Published var routeExcludePending = false
+    @Published var supportsRouteExclude = false
     @Published var browserLanguage = false
     /// 网络服务当前套用的出口时区；空表示系统时区未被修改。
     @Published var appliedTimezone = ""
+    /// 启动时即捕获当前可执行文件 inode，后续用于检测磁盘应用包是否被覆盖替换。
+    @Published var appBundleReplaced = isRunningReplacedAppBundle()
     @Published var serviceStatus = serviceRegistrationStatus()
     @Published var hasOldService = hasInstalledServiceArtifacts()
     @Published var hasBackup = false
 
     var selectedProfile: ExitProfile? { profiles.first { $0.id == selected } }
     var selectedSubscription: Subscription? { subscriptions.first { $0.uid == subscriptionUID } }
-    var serviceReady: Bool { serviceStatus == "enabled" }
-    var serviceVersionMismatch: Bool { !serviceReady && hasOldService }
+    var serviceReady: Bool { !appBundleReplaced && serviceStatus == "enabled" }
+    var serviceVersionMismatch: Bool { !appBundleReplaced && !serviceReady && hasOldService }
     var isDraftAutoRelay: Bool { relay == Self.autoRelayValue }
     var isRunningAutoRelay: Bool { running && autoRelay }
     var autoRelayHealthy: Bool { ["ready", "degraded"].contains(autoRelayState) }
@@ -460,17 +475,20 @@ struct VerifiedExitKey: Equatable {
         sceneActive && manualLatencyAllowed
     }
     private var shouldSyncLinkStatus: Bool {
-        running && stateKnown && !recoveryNeeded && (autoRelay || supportsNetworkRecovery)
+        serviceReady && running && stateKnown && !recoveryNeeded && (autoRelay || supportsNetworkRecovery)
     }
 
-    /// 覆盖目标订阅、选择值、静态出口及主/备订阅缓存版本变化，自动模式下其他订阅更新也会刷新预热。
+    /// 覆盖目标订阅、选择值、静态出口、主/备订阅缓存及绕过 TUN 网段变化，变更时刷新预热。
     var prewarmKey: String {
         let versions = subscriptions.map { "\($0.uid):\($0.updated_at ?? "")" }.joined(separator: ",")
-        return "\(subscriptionUID)\n\(selected ?? "")\n\(relay)\n\(versions)"
+        let excludes = routeExcludeCustom.joined(separator: ",")
+        return "\(subscriptionUID)\n\(selected ?? "")\n\(relay)\n\(versions)\n\(excludes)"
     }
 
-    var shouldOfferStop: Bool { serviceReady && (running || !stateKnown || recoveryNeeded) }
+    var shouldOfferStop: Bool { running || (serviceReady && (!stateKnown || recoveryNeeded)) }
     var hasVerifiedCurrentExit: Bool {
+        guard serviceReady, stateKnown else { return false }
+
         if supportsNetworkRecovery
             && (linkState != "ready" || !tunHealthy || silentVerifying || silentVerifyScheduled || silentVerifyExhausted) {
             return false
@@ -480,7 +498,7 @@ struct VerifiedExitKey: Equatable {
     }
 
     var connectionVerified: Bool {
-        running && stateKnown && tun && hasVerifiedCurrentExit && verifiedAt != nil && !error
+        running && tun && hasVerifiedCurrentExit && verifiedAt != nil && !error
     }
 
     init() {
@@ -535,6 +553,10 @@ struct VerifiedExitKey: Equatable {
     }
 
     var serviceLabel: String {
+        if appBundleReplaced {
+            return "应用已更新，请重启界面"
+        }
+
         if serviceReady {
             return "网络服务已启用"
         }
@@ -593,10 +615,32 @@ struct VerifiedExitKey: Equatable {
         stopLatencySchedule()
     }
 
-    /// 同步当前应用签名对应的网络服务注册状态与旧服务产物检测结果。
-    func refreshServiceStatus() {
-        serviceStatus = serviceRegistrationStatus()
+    /// 同步应用与服务的签名匹配状态，失去控制时撤销旧出口的实测标记。
+    /// - Parameter reportedStatus: 磁盘上的客户端回报的注册状态，未查询时仅检查当前进程。
+    func refreshServiceStatus(reportedStatus: String? = nil) {
+        appBundleReplaced = isRunningReplacedAppBundle()
+        serviceStatus = appBundleReplaced || reportedStatus == "notRegistered" ? "notRegistered" : serviceRegistrationStatus()
         hasOldService = hasInstalledServiceArtifacts()
+
+        // 首次安装前仍可离线管理。旧服务可能还在转发流量，失去同步后不能继续显示已验证。
+        if !serviceReady && (appBundleReplaced || hasOldService || running) {
+            markStateUnknown(serviceLabel)
+        }
+    }
+
+    /// 退出当前旧界面进程并重新打开磁盘上的新版应用，不停止后台网络服务与当前连接。
+    func relaunchApp() {
+        guard !busy else {
+            return
+        }
+
+        if scheduleAppRelaunch() {
+            NSApplication.shared.terminate(nil)
+            return
+        }
+
+        error = true
+        setMessage("未找到磁盘上的应用文件，请退出后从「应用程序」重新打开。")
     }
 
     /// 安装网络服务前收口在途后台任务，避免清理旧运行态后仍被旧子进程写回过期文件。
@@ -645,6 +689,14 @@ struct VerifiedExitKey: Equatable {
             return
         }
 
+        refreshServiceStatus()
+        // 旧进程对应磁盘应用已被替换时禁止直接安装，避免把服务锁定到新包签名而当前窗口继续失步。
+        if appBundleReplaced {
+            error = true
+            setMessage("磁盘上的应用已更新，请先点击上方「重启应用」，再更新网络服务。")
+            return
+        }
+
         cancelBackgroundTasksForServiceInstall()
         busy = true
         setMessage(serviceVersionMismatch
@@ -674,7 +726,7 @@ struct VerifiedExitKey: Equatable {
         // 主动刷新或重新打开时才追加实测；自动模式仅在 ready/degraded 时触发，避免在 probing/unavailable 盲打 REJECT。
         refreshServiceStatus()
         call(["op": "status"], preservedMessage: preservedMessage) { ok in
-            if ok && verify && self.running && self.stateKnown && !self.recoveryNeeded {
+            if ok && verify && self.serviceReady && self.running && self.stateKnown && !self.recoveryNeeded {
                 if self.supportsNetworkRecovery {
                     self.reconcileSilentVerification()
                 } else if !self.isRunningAutoRelay || self.autoRelayHealthy {
@@ -742,6 +794,46 @@ struct VerifiedExitKey: Equatable {
         let profileID = running ? activeProfileID : (selected ?? "")
         let currentRelay = running && !activeRelay.isEmpty ? activeRelay : relay
         call(["op": "set_whitelist", "entries": entries, "id": profileID, "relay": currentRelay], completion: completion)
+    }
+
+    /// 读取绕过 TUN 配置文件最新原文与校验状态，不占用前台操作锁。
+    /// - Parameters:
+    ///   - ensureFile: 为真且文件尚不存在时创建带默认注释模板的配置文件。
+    ///   - completion: 在主线程回调后端返回的原始响应字典。
+    func getRouteExclude(ensureFile: Bool = false, completion: @escaping ([String: Any]) -> Void) {
+        let isRunning = running
+        Task {
+            let result = await backendReply(["op": "get_route_exclude", "ensure_file": ensureFile, "running": isRunning])
+            if result["ok"] as? Bool == true {
+                if let builtin = result["builtin"] as? [String], routeExcludeBuiltin != builtin { routeExcludeBuiltin = builtin }
+                if let custom = result["custom_cidrs"] as? [String], routeExcludeCustom != custom { routeExcludeCustom = custom }
+                if let limit = result["limit"] as? Int, routeExcludeLimit != limit { routeExcludeLimit = limit }
+                if let path = result["path"] as? String, routeExcludePath != path { routeExcludePath = path }
+                if let err = result["error"] as? String, routeExcludeError != err { routeExcludeError = err }
+                if let pending = result["pending"] as? Bool, routeExcludePending != pending { routeExcludePending = pending }
+            }
+
+            completion(result)
+        }
+    }
+
+    /// 保存绕过 TUN 网段配置文件；已连接且有效网段变化时立即热重载并验证，失败自动回滚。
+    /// - Parameters:
+    ///   - text: 用户编辑的配置文件原文（保留 # 注释）。
+    ///   - revision: 读取原文时返回的版本，供后端检查并发修改。
+    ///   - completion: 返回本次保存是否成功。
+    func setRouteExclude(_ text: String, revision: String, completion: @escaping (Bool) -> Void) {
+        routeExcludeSaveError = nil
+        guard !recoveryNeeded, !busy else {
+            routeExcludeSaveError = "当前有未完成的操作，请稍后再保存。"
+            completion(false)
+            return
+        }
+
+        let profileID = running ? activeProfileID : (selected ?? "")
+        let currentRelay = running && !activeRelay.isEmpty ? activeRelay : relay
+        call(["op": "set_route_exclude", "text": text, "revision": revision,
+              "id": profileID, "relay": currentRelay], completion: completion)
     }
 
     /// 系统时区跟随出口：已连接时立即设置或恢复，刷新网页即可生效；未连接时只记住设置。
@@ -984,20 +1076,28 @@ struct VerifiedExitKey: Equatable {
         // 非 NETWORK_OPS 操作在后端不会中止 silent_verify；仅在会改路由或替代核验的操作前取消，避免撞锁耗尽重试。
         let cancelsSilentVerify = [
             "start", "switch", "stop", "restore", "select_subscription",
-            "update_subscription", "set_global_static", "set_whitelist", "verify"
+            "update_subscription", "set_global_static", "set_whitelist", "set_route_exclude", "verify"
         ].contains(op)
         if cancelsSilentVerify {
             cancelSilentVerification()
         }
+
         busy = true
         checking = op == "verify"
-        error = false
+
+        // 网段草稿可能在应用前就被拒绝，先保留已有的链路和补检错误。
+        let savingRouteExclude = op == "set_route_exclude"
+        if !savingRouteExclude {
+            error = false
+        }
+
         let labels = [
             "status": "正在读取本机配置…", "select_subscription": "正在切换订阅…",
             "switch": running ? "正在验证并切换出口…" : "正在保存出口选择…",
             "set_global_static": running ? "正在切换国内流量出口并验证…" : "正在保存设置…",
             "set_sync_timezone": running ? "正在设置系统时区…" : "正在保存设置…",
             "set_whitelist": running ? "正在更新直连白名单并验证…" : "正在保存直连白名单…",
+            "set_route_exclude": running ? "正在更新绕过 TUN 网段并验证…" : "正在保存绕过 TUN 网段…",
             "set_browser_language": "正在退出 Chrome 并修改语言…",
             "verify": "正在验证出口、系统 DNS 与网页连接…", "import_current": "正在载入当前静态 IP…",
             "import": "正在导入静态 IP…", "save": "正在保存…", "restore": "正在恢复配置…",
@@ -1049,8 +1149,15 @@ struct VerifiedExitKey: Equatable {
                         || originalError.contains("网络切换中，正在自动恢复")
                         || originalError.contains("当前网络暂不可通")
                         || originalError.contains("整机 TUN 路由未生效"))
-                setMessage(originalError, isLinkError: isLinkVerifyError)
-                error = true
+
+                // 回读后仍是已验证的同一条线路时，只在编辑器提示保存错误。失联或回滚换代仍走全局错误处理。
+                if savingRouteExclude && connectionVerified && serviceError.isEmpty && !recoveryNeeded {
+                    routeExcludeSaveError = originalError
+                } else {
+                    setMessage(originalError, isLinkError: isLinkVerifyError)
+                    error = true
+                }
+
                 busy = false
                 reconcileAutoStatusPolling()
                 completion?(false)
@@ -1060,6 +1167,18 @@ struct VerifiedExitKey: Equatable {
                 reverifyIfCleared(clearsExit && op != "verify", preservedFailure: originalError)
                 flushPendingLinkStatusSync()
                 return
+            }
+
+            // 仅当绕过 TUN 网段真正重载内核且因并发切网未带回实测 IP 时，才清空旧出口交由补验接管。
+            let routeExcludeReloadedWithoutIP = savingRouteExclude
+                && result["reloaded"] as? Bool == true
+                && (result["ip"] as? String ?? "").isEmpty
+            if routeExcludeReloadedWithoutIP && !exitIP.isEmpty {
+                clearExitVerification(preserveLocationCache: true)
+            }
+
+            if savingRouteExclude {
+                error = false
             }
 
             setMessage(preservedMessage ?? (result["message"] as? String ?? ""))
@@ -1076,7 +1195,7 @@ struct VerifiedExitKey: Equatable {
                 reconcileSilentVerification()
             }
             completion?(true)
-            reverifyIfCleared(clearsExit && op != "verify")
+            reverifyIfCleared((clearsExit || routeExcludeReloadedWithoutIP) && op != "verify")
             flushPendingLinkStatusSync()
         }
     }
@@ -1096,10 +1215,13 @@ struct VerifiedExitKey: Equatable {
         call(["op": "verify"], preservedMessage: preservedFailure)
     }
 
+    /// 停止状态同步并撤销当前出口核验，保留最后一次运行标记供用户尝试断开。
+    /// - Parameter reason: 服务失联或签名不匹配时的提示，缺省使用通用提示。
     private func markStateUnknown(_ reason: String?) {
         stateKnown = false
         stopAutoStatusPolling()
         pendingLinkStatusSync = false
+
         cancelSilentVerification(resetRetry: true)
         verifiedKey = nil
         clearExitVerification()
@@ -1305,6 +1427,12 @@ struct VerifiedExitKey: Equatable {
             return true
         }
 
+        // 磁盘应用包已被原地替换时立刻停止进程内直连，避免旧进程心跳反复失败伪装成中转待确认。
+        if isRunningReplacedAppBundle() {
+            refreshServiceStatus()
+            return false
+        }
+
         let capturedAutoGen = autoGeneration
         let capturedConfigGen = configGeneration
         autoStatusPollInFlightOpVersion = capturedOpVersion
@@ -1321,17 +1449,17 @@ struct VerifiedExitKey: Equatable {
             serviceRequest(["op": "auto_relay_status"])
         }.value
 
-        guard !Task.isCancelled,
-              !busy,
-              operationVersion == capturedOpVersion,
-              running,
-              stateKnown,
-              (autoRelay || supportsNetworkRecovery) else {
+        guard !Task.isCancelled, !busy, operationVersion == capturedOpVersion, shouldSyncLinkStatus else {
             return true
         }
 
-        // 心跳暂时不可读只标为待确认，不触发重连、验证或重载。
         guard reply["ok"] as? Bool == true else {
+            refreshServiceStatus()
+            if !serviceReady {
+                return false
+            }
+
+            // 心跳暂时不可读只标为待确认，不触发重连、验证或重载。
             if autoRelay && autoRelayState != "unknown" {
                 autoRelayState = "unknown"
             }
@@ -1341,6 +1469,8 @@ struct VerifiedExitKey: Equatable {
         if let caps = reply["capabilities"] as? [String] {
             let nextSupport = caps.contains(networkRecoveryCapability)
             if supportsNetworkRecovery != nextSupport { supportsNetworkRecovery = nextSupport }
+            let nextRouteExclude = caps.contains(tunRouteExcludeCapability)
+            if supportsRouteExclude != nextRouteExclude { supportsRouteExclude = nextRouteExclude }
         }
 
         let stillRunning = reply["running"] as? Bool ?? false
@@ -1472,7 +1602,8 @@ struct VerifiedExitKey: Equatable {
 
     /// 根据链路状态与已核验代次键决定是否发起一次非阻塞静默出口核验。
     private func reconcileSilentVerification() {
-        let ready = running
+        let ready = serviceReady
+            && running
             && stateKnown
             && !recoveryNeeded
             && supportsNetworkRecovery
@@ -1848,9 +1979,19 @@ struct VerifiedExitKey: Equatable {
         if let value = result["global_static"] as? Bool { globalStatic = value }
         if let value = result["sync_timezone"] as? Bool { syncTimezone = value }
         if let value = result["direct_whitelist"] as? [String] { directWhitelist = value }
+        if let value = result["route_exclude_builtin"] as? [String], routeExcludeBuiltin != value { routeExcludeBuiltin = value }
+        if let value = result["route_exclude_custom"] as? [String], routeExcludeCustom != value { routeExcludeCustom = value }
+        if let value = result["route_exclude_limit"] as? Int, routeExcludeLimit != value { routeExcludeLimit = value }
+        if let value = result["route_exclude_path"] as? String, routeExcludePath != value { routeExcludePath = value }
+        if let value = result["route_exclude_error"] as? String, routeExcludeError != value { routeExcludeError = value }
+        if let value = result["route_exclude_pending"] as? Bool, routeExcludePending != value { routeExcludePending = value }
         if let value = result["browser_language"] as? Bool { browserLanguage = value }
         if let value = result["timezone"] as? String { appliedTimezone = value }
-        if let value = result["service_status"] as? String, ["enabled", "notRegistered"].contains(value) { serviceStatus = value }
+        // 后端通过磁盘可执行文件查询服务，不能用子进程的 enabled 覆盖当前旧进程自身的签名状态。
+        if let value = result["service_status"] as? String, ["enabled", "notRegistered"].contains(value) {
+            refreshServiceStatus(reportedStatus: value)
+        }
+
         if let value = result["backup"] as? Bool { hasBackup = value }
 
         // 先更新 configured_exit，使后续 updateAutoVersion 判断 isRelayOnlyActive 时读到本次配置。
@@ -1864,6 +2005,8 @@ struct VerifiedExitKey: Equatable {
         if let caps = result["capabilities"] as? [String] {
             let nextSupport = caps.contains(networkRecoveryCapability)
             if supportsNetworkRecovery != nextSupport { supportsNetworkRecovery = nextSupport }
+            let nextRouteExclude = caps.contains(tunRouteExcludeCapability)
+            if supportsRouteExclude != nextRouteExclude { supportsRouteExclude = nextRouteExclude }
         }
         let previousConfigGen = configGeneration
         let previousNetworkGen = networkGeneration
@@ -2451,6 +2594,7 @@ struct ContentView: View {
     @State private var nodeSelectorWidth: CGFloat = 420
     @State private var languageTarget: Bool?
     @State private var editingWhitelist = false
+    @State private var editingRouteExclude = false
     /// 关闭「使用静态 IP」前的选择，重新开启时优先恢复。
     @State private var lastProfileID: String?
 
@@ -2500,8 +2644,12 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
                     header
-                    if !model.serviceReady { serviceNotice }
-                    if !model.serviceVersionMismatch && (model.recoveryNeeded || !model.serviceError.isEmpty) { recoveryNotice }
+                    if model.appBundleReplaced {
+                        replacedAppNotice
+                    } else if !model.serviceReady {
+                        serviceNotice
+                    }
+                    if !model.appBundleReplaced && !model.serviceVersionMismatch && (model.recoveryNeeded || !model.serviceError.isEmpty) { recoveryNotice }
                     if !model.autoUnavailableBanner.isEmpty { autoUnavailableNotice }
                     hero
                     exitSettings
@@ -2533,6 +2681,7 @@ struct ContentView: View {
         .sheet(item: $editing) { profile in AddView(model: model, existing: profile) }
         .sheet(isPresented: $addingSubscription) { AddSubscriptionView(model: model) }
         .sheet(isPresented: $editingWhitelist) { WhitelistView(model: model) }
+        .sheet(isPresented: $editingRouteExclude) { RouteExcludeView(model: model) }
         .alert(model.running ? "应用这个静态出口？" : "保存这个出口选择？", isPresented: $confirming) {
             Button("取消", role: .cancel) {}
             Button(model.running ? "验证并切换" : "保存选择") {
@@ -2544,7 +2693,9 @@ struct ContentView: View {
         .alert("恢复上次配置？", isPresented: $restoring) {
             Button("取消", role: .cancel) {}
             Button("恢复") { model.call(["op": "restore"]) }
-        } message: { Text("恢复上一次切换前的配置和出口。") }
+        } message: {
+            Text("恢复上次配置和出口时，可能会覆盖或删除绕过 TUN 网段文件（route-exclude.conf）。应用会先将原文件备份到 standalone/backups 目录。")
+        }
     }
 
     // MARK: - 侧栏
@@ -2758,6 +2909,15 @@ struct ContentView: View {
         }.padding(14).background(Palette.warningSoft, in: RoundedRectangle(cornerRadius: 14))
     }
 
+    private var replacedAppNotice: some View {
+        notice(icon: "arrow.triangle.2.circlepath.circle",
+               title: model.serviceLabel,
+               detail: ["应用文件已被替换，当前窗口无法确认连接状态。重启界面不会停止服务。如果新版提示签名不匹配，更新网络服务会断开连接。"],
+               action: "重启应用") {
+            model.relaunchApp()
+        }
+    }
+
     private var serviceNotice: some View {
         let detail = model.serviceVersionMismatch
             ? "检测到旧版本网络服务；点击后会自动停止旧服务、清理旧应用副本与运行态，并保留你的订阅、静态 IP 与设置。"
@@ -2949,7 +3109,13 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var heroDetail: some View {
-        if let phase = heroRecoveryPhase {
+        if model.appBundleReplaced {
+            Text("磁盘上的应用已更新，请点击上方「重启应用」后重新确认连接状态")
+                .font(.system(size: 13)).foregroundStyle(Palette.warning)
+        } else if model.serviceVersionMismatch {
+            Text("检测到旧版本网络服务，请先点击上方「更新网络服务」")
+                .font(.system(size: 13)).foregroundStyle(Palette.text2)
+        } else if let phase = heroRecoveryPhase {
             switch phase {
             case .offline:
                 Text(model.isRelayOnlyActive
@@ -2996,7 +3162,7 @@ struct ContentView: View {
         } else if model.checking {
             Text("正在通过当前线路检测…").font(.system(size: 13)).foregroundStyle(Palette.text2)
         } else if !model.serviceReady {
-            Text(model.serviceVersionMismatch ? "检测到旧版本网络服务，请先点击上方「更新网络服务」" : "请先安装配套网络服务")
+            Text("请先安装配套网络服务")
                 .font(.system(size: 13)).foregroundStyle(Palette.text2)
         } else {
             Text(!model.stateKnown ? "无法确认连接状态，请刷新或停止连接" : (model.running ? "检测后显示实际公网出口" : "选择订阅与中转节点（静态 IP 可选），然后开始连接"))
@@ -3503,6 +3669,23 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading).gridCellColumns(2)
                         .help("填入的域名（含子域名）、IP/网段与应用在所有模式下都直接使用本机网络，TCP 与 UDP 均放行，域名用国内 DNS 解析。")
                 }
+                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
+                GridRow {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("绕过 TUN 网段").font(.system(size: 13, weight: .semibold))
+                            Text(routeExcludeSummary)
+                                .font(.system(size: 11))
+                                .foregroundStyle(!model.routeExcludeError.isEmpty ? Palette.danger : ((model.serviceReady && !model.supportsRouteExclude) || model.routeExcludePending ? Palette.warning : Palette.text2))
+                                .lineLimit(1).truncationMode(.tail)
+                        }
+                        Spacer(minLength: 8)
+                        Button("编辑") { editingRouteExclude = true }.controlSize(.small)
+                            .disabled(model.busy || model.recoveryNeeded)
+                    }.padding(.horizontal, 16).padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading).gridCellColumns(2)
+                        .help("对字面 IPv4 目标在内核路由层绕过 utun78，适合追加企业 VPN 网关等公网 IPv4 网段。fake-IP 域名流量仍按当前 DNS 配置处理。")
+                }
             }.background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.border))
         }.alert(languageTarget == true ? "把 Chrome 语言改为英文？" : "恢复 Chrome 原来的语言？", isPresented: Binding(get: { languageTarget != nil }, set: { if !$0 { languageTarget = nil } })) {
@@ -3512,6 +3695,28 @@ struct ContentView: View {
                 languageTarget = nil
             }
         } message: { Text("需要先退出 Chrome 才能修改语言，改完会重新打开并恢复标签页。未保存的网页表单内容可能丢失。") }
+    }
+
+    private var routeExcludeSummary: String {
+        if !model.routeExcludeError.isEmpty {
+            return "配置文件存在错误，请点击编辑修复"
+        }
+
+        if model.serviceReady && !model.supportsRouteExclude {
+            return "需重装网络服务以启用内置私网与企业 VPN 绕过"
+        }
+
+        if model.routeExcludePending {
+            return "配置已修改，尚未应用到当前连接"
+        }
+
+        if model.routeExcludeCustom.isEmpty {
+            return "内置 5 段私网已默认绕过，适用于字面 IPv4 路由"
+        }
+
+        let preview = model.routeExcludeCustom.prefix(2).joined(separator: "、")
+        let suffix = model.routeExcludeCustom.count > 2 ? "…" : ""
+        return "内置私网 + \(model.routeExcludeCustom.count) 条自定义 · \(preview)\(suffix)"
     }
 
     private func settingRow(_ title: String, detail: String, isOn: Bool, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -3646,6 +3851,155 @@ struct WhitelistView: View {
         let paths = panel.urls.map { $0.standardizedFileURL.path }.filter { !existing.contains($0) }
         guard !paths.isEmpty else { return }
         text += (text.isEmpty || text.hasSuffix("\n") ? "" : "\n") + paths.joined(separator: "\n")
+    }
+}
+
+/// 绕过 TUN 网段（企业 VPN 共存）编辑器：顶部只读展示内置私网基线，主体保留 `#` 注释编辑独立配置文件。
+struct RouteExcludeView: View {
+    @ObservedObject var model: Model
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var loading = true
+    @State private var loadError = ""
+    @State private var saveError = ""
+    @State private var filePath = ""
+    @State private var loadedText = ""
+    @State private var loadedRevision: String?
+
+    private var saveDisabled: Bool {
+        loading || loadedRevision == nil || (!loadError.isEmpty && text == loadedText)
+    }
+
+    private var nonCommentLineCount: Int {
+        text.components(separatedBy: .newlines).filter { line in
+            let body = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            return !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.count
+    }
+
+    private var editorStatus: String {
+        if loading { return "正在读取配置文件…" }
+        if loadedRevision == nil { return "只读预览" }
+
+        return "当前 \(nonCommentLineCount) 行条目（上限 \(model.routeExcludeLimit) 条自定义）"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("绕过 TUN 网段（企业 VPN 共存）").font(.title2.bold())
+            Text("字面 IPv4 目标网段在系统内核路由层直接绕过 utun78，不经过本应用代理。fake-IP 域名流量仍按当前 DNS 配置处理。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("内置默认绕过（始终生效，无需重复填写）：")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(model.routeExcludeBuiltin.joined(separator: " · "))
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(Palette.text)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("自定义扩展（仅 IPv4 / CIDR，支持 # 注释，上限 \(model.routeExcludeLimit) 条）：")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                TextEditor(text: $text)
+                    .font(.system(size: 13, design: .monospaced)).frame(height: 200)
+                    .scrollContentBackground(.hidden).padding(6)
+                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+                    .disabled(loading || loadedRevision == nil || model.busy)
+            }
+
+            Text("建议先连接 EasyConnect，再连接本应用。直连白名单只能补充网关连接路径，无法解决企业域名的 fake-IP 解析问题。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+
+            if model.running {
+                Label("若保存后生效的网段发生变化，应用会重载配置并断开本应用管理的所有连接。下载和 SSH 会话可能中断。", systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !loadError.isEmpty || !saveError.isEmpty {
+                Text(loadError.isEmpty ? saveError : loadError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+
+            HStack {
+                Button("在访达中显示") { revealConfigFile() }.disabled(loading)
+                Text(editorStatus).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存") {
+                    guard let loadedRevision else { return }
+
+                    loadError = ""
+                    saveError = ""
+                    model.setRouteExclude(text, revision: loadedRevision) { ok in
+                        if ok {
+                            dismiss()
+                            return
+                        }
+
+                        // 只展示本次保存的错误，重新打开后不再沿用旧草稿的冲突提示。
+                        saveError = model.routeExcludeSaveError ?? model.message
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(saveDisabled)
+            }.disabled(model.busy)
+        }
+        .padding(24).frame(width: 520)
+        .onAppear { reloadFromDisk() }
+    }
+
+    /// 打开弹窗时一并记录原文和版本，超限或读取失败时保持只读。
+    private func reloadFromDisk() {
+        loading = true
+        loadError = ""
+        loadedRevision = nil
+
+        model.getRouteExclude(ensureFile: false) { result in
+            loading = false
+            if result["ok"] as? Bool != true {
+                loadError = result["error"] as? String ?? "无法读取绕过 TUN 配置文件。"
+                return
+            }
+
+            text = result["text"] as? String ?? ""
+            loadedText = text
+            loadedRevision = result["revision"] as? String
+            filePath = result["path"] as? String ?? model.routeExcludePath
+            loadError = result["error"] as? String ?? ""
+        }
+    }
+
+    /// 若文件尚未创建则先写入默认模板，再在访达中高亮定位配置文件。
+    private func revealConfigFile() {
+        loading = true
+        model.getRouteExclude(ensureFile: loadedRevision == "missing") { result in
+            loading = false
+            guard result["ok"] as? Bool == true else {
+                loadError = result["error"] as? String ?? "无法创建绕过 TUN 配置文件。"
+                return
+            }
+
+            let resolved = result["path"] as? String ?? filePath
+            if !resolved.isEmpty {
+                filePath = resolved
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: resolved)])
+            }
+
+            // 仅接纳本次创建的模板。外部改动不得更新旧草稿的版本，否则保存时无法发现冲突。
+            if result["created"] as? Bool == true, let template = result["text"] as? String {
+                if text == loadedText { text = template }
+
+                loadedText = template
+                loadedRevision = result["revision"] as? String
+            }
+        }
     }
 }
 
