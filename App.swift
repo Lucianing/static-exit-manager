@@ -439,6 +439,14 @@ struct VerifiedExitKey: Equatable {
     ]
     /// 用户自定义的绕过 TUN 公网网段（已按最小前缀 /8 折叠）。
     @Published var routeExcludeCustom: [String] = []
+    @Published var routeExcludeGateways: [String] = []
+    @Published var vpnGatewayAddresses: [String: [String]] = [:]
+    @Published var vpnGatewayRetained: [String: [String]] = [:]
+    @Published var vpnGatewayPrivateCIDRs: [String] = []
+    @Published var vpnGatewayVerified = false
+    @Published var vpnGatewayPending = false
+    @Published var vpnGatewayWarning = ""
+    @Published var supportsVPNGateway = false
     @Published var routeExcludeLimit = 32
     @Published var routeExcludePath = ""
     @Published var routeExcludeError = ""
@@ -481,7 +489,8 @@ struct VerifiedExitKey: Equatable {
     /// 覆盖目标订阅、选择值、静态出口、主/备订阅缓存及绕过 TUN 网段变化，变更时刷新预热。
     var prewarmKey: String {
         let versions = subscriptions.map { "\($0.uid):\($0.updated_at ?? "")" }.joined(separator: ",")
-        let excludes = routeExcludeCustom.joined(separator: ",")
+        let excludes = (routeExcludeCustom + routeExcludeGateways).joined(separator: ",")
+
         return "\(subscriptionUID)\n\(selected ?? "")\n\(relay)\n\(versions)\n\(excludes)"
     }
 
@@ -807,22 +816,32 @@ struct VerifiedExitKey: Equatable {
             if result["ok"] as? Bool == true {
                 if let builtin = result["builtin"] as? [String], routeExcludeBuiltin != builtin { routeExcludeBuiltin = builtin }
                 if let custom = result["custom_cidrs"] as? [String], routeExcludeCustom != custom { routeExcludeCustom = custom }
+                if let hosts = result["gateways"] as? [String], routeExcludeGateways != hosts { routeExcludeGateways = hosts }
                 if let limit = result["limit"] as? Int, routeExcludeLimit != limit { routeExcludeLimit = limit }
                 if let path = result["path"] as? String, routeExcludePath != path { routeExcludePath = path }
                 if let err = result["error"] as? String, routeExcludeError != err { routeExcludeError = err }
-                if let pending = result["pending"] as? Bool, routeExcludePending != pending { routeExcludePending = pending }
+                if let pending = result["pending"] as? Bool {
+                    // get_route_exclude 不触发 XPC，挂起返回后按当前 running 与服务已同步的 100.64 放行网段合并判断。
+                    let hosts = result["gateways"] as? [String] ?? routeExcludeGateways
+                    let diskPrivateCIDRs = result["gateway_private_cidrs"] as? [String] ?? []
+                    let hasError = !(result["error"] as? String ?? "").isEmpty
+                    let pendingPrivate = !hasError && !hosts.isEmpty && diskPrivateCIDRs != vpnGatewayPrivateCIDRs
+                    let mergedPending = running && (pending || pendingPrivate)
+                    if routeExcludePending != mergedPending { routeExcludePending = mergedPending }
+                }
             }
 
             completion(result)
         }
     }
 
-    /// 保存绕过 TUN 网段配置文件；已连接且有效网段变化时立即热重载并验证，失败自动回滚。
+    /// 保存绕过 TUN 网段配置文件；已连接且有效网段变化或主动刷新网关时热重载并验证，失败自动回滚。
     /// - Parameters:
     ///   - text: 用户编辑的配置文件原文（保留 # 注释）。
     ///   - revision: 读取原文时返回的版本，供后端检查并发修改。
+    ///   - refreshGateways: 是否显式强制从物理网卡重新解析当前网关域名。
     ///   - completion: 返回本次保存是否成功。
-    func setRouteExclude(_ text: String, revision: String, completion: @escaping (Bool) -> Void) {
+    func setRouteExclude(_ text: String, revision: String, refreshGateways: Bool = false, completion: @escaping (Bool) -> Void) {
         routeExcludeSaveError = nil
         guard !recoveryNeeded, !busy else {
             routeExcludeSaveError = "当前有未完成的操作，请稍后再保存。"
@@ -833,7 +852,7 @@ struct VerifiedExitKey: Equatable {
         let profileID = running ? activeProfileID : (selected ?? "")
         let currentRelay = running && !activeRelay.isEmpty ? activeRelay : relay
         call(["op": "set_route_exclude", "text": text, "revision": revision,
-              "id": profileID, "relay": currentRelay], completion: completion)
+              "refresh_gateways": refreshGateways, "id": profileID, "relay": currentRelay], completion: completion)
     }
 
     /// 系统时区跟随出口：已连接时立即设置或恢复，刷新网页即可生效；未连接时只记住设置。
@@ -1097,7 +1116,7 @@ struct VerifiedExitKey: Equatable {
             "set_global_static": running ? "正在切换国内流量出口并验证…" : "正在保存设置…",
             "set_sync_timezone": running ? "正在设置系统时区…" : "正在保存设置…",
             "set_whitelist": running ? "正在更新直连白名单并验证…" : "正在保存直连白名单…",
-            "set_route_exclude": running ? "正在更新绕过 TUN 网段并验证…" : "正在保存绕过 TUN 网段…",
+            "set_route_exclude": running ? "正在更新网关与网段并验证…" : "正在保存网关与网段…",
             "set_browser_language": "正在退出 Chrome 并修改语言…",
             "verify": "正在验证出口、系统 DNS 与网页连接…", "import_current": "正在载入当前静态 IP…",
             "import": "正在导入静态 IP…", "save": "正在保存…", "restore": "正在恢复配置…",
@@ -1406,6 +1425,44 @@ struct VerifiedExitKey: Equatable {
         }
     }
 
+    /// 更新全量状态和后台摘要共用的服务能力与网关信息，局部回复缺失字段时保持原值。
+    /// - Parameter result: 后端状态或服务只读摘要。
+    private func updateNetworkSupport(_ result: [String: Any]) {
+        if let caps = result["capabilities"] as? [String] {
+            let recovery = caps.contains(networkRecoveryCapability)
+            let routes = caps.contains(tunRouteExcludeCapability)
+            let gateways = caps.contains(vpnGatewayCapability)
+            if supportsNetworkRecovery != recovery { supportsNetworkRecovery = recovery }
+            if supportsRouteExclude != routes { supportsRouteExclude = routes }
+            if supportsVPNGateway != gateways { supportsVPNGateway = gateways }
+        }
+
+        // 旧地址只保留路由。DNS 发布的地址与系统路径核对结果分别来自当前服务代次。
+        if let ips = result["vpn_gateway_addresses"] as? [String: [String]], vpnGatewayAddresses != ips {
+            vpnGatewayAddresses = ips
+        }
+
+        if let old = result["vpn_gateway_retained"] as? [String: [String]], vpnGatewayRetained != old {
+            vpnGatewayRetained = old
+        }
+
+        if let privateCIDRs = result["vpn_gateway_private_cidrs"] as? [String], vpnGatewayPrivateCIDRs != privateCIDRs {
+            vpnGatewayPrivateCIDRs = privateCIDRs
+        }
+
+        if let verified = result["vpn_gateway_verified"] as? Bool, vpnGatewayVerified != verified {
+            vpnGatewayVerified = verified
+        }
+
+        if let pending = result["vpn_gateway_pending"] as? Bool, vpnGatewayPending != pending {
+            vpnGatewayPending = pending
+        }
+
+        if let warning = result["vpn_gateway_warning"] as? String, vpnGatewayWarning != warning {
+            vpnGatewayWarning = warning
+        }
+    }
+
     /// 在后台读取一次 XPC 摘要（不门控 `sceneActive`，供 Darwin 唤醒在后台完成静默核验）。
     /// - Returns: 本次实际发起 XPC 查询但服务返回失败时为 false；其余情况（成功或已记为待补拉）为 true。
     @discardableResult
@@ -1466,12 +1523,7 @@ struct VerifiedExitKey: Equatable {
             return false
         }
 
-        if let caps = reply["capabilities"] as? [String] {
-            let nextSupport = caps.contains(networkRecoveryCapability)
-            if supportsNetworkRecovery != nextSupport { supportsNetworkRecovery = nextSupport }
-            let nextRouteExclude = caps.contains(tunRouteExcludeCapability)
-            if supportsRouteExclude != nextRouteExclude { supportsRouteExclude = nextRouteExclude }
-        }
+        updateNetworkSupport(reply)
 
         let stillRunning = reply["running"] as? Bool ?? false
         let stillAuto = reply["auto_relay"] as? Bool ?? false
@@ -1981,6 +2033,7 @@ struct VerifiedExitKey: Equatable {
         if let value = result["direct_whitelist"] as? [String] { directWhitelist = value }
         if let value = result["route_exclude_builtin"] as? [String], routeExcludeBuiltin != value { routeExcludeBuiltin = value }
         if let value = result["route_exclude_custom"] as? [String], routeExcludeCustom != value { routeExcludeCustom = value }
+        if let value = result["route_exclude_gateways"] as? [String], routeExcludeGateways != value { routeExcludeGateways = value }
         if let value = result["route_exclude_limit"] as? Int, routeExcludeLimit != value { routeExcludeLimit = value }
         if let value = result["route_exclude_path"] as? String, routeExcludePath != value { routeExcludePath = value }
         if let value = result["route_exclude_error"] as? String, routeExcludeError != value { routeExcludeError = value }
@@ -2002,12 +2055,8 @@ struct VerifiedExitKey: Equatable {
         }
 
         // 能力与链路代次字段仅在回包存在对应键时更新，避免 save/verify 等局部回复误清状态。
-        if let caps = result["capabilities"] as? [String] {
-            let nextSupport = caps.contains(networkRecoveryCapability)
-            if supportsNetworkRecovery != nextSupport { supportsNetworkRecovery = nextSupport }
-            let nextRouteExclude = caps.contains(tunRouteExcludeCapability)
-            if supportsRouteExclude != nextRouteExclude { supportsRouteExclude = nextRouteExclude }
-        }
+        updateNetworkSupport(result)
+
         let previousConfigGen = configGeneration
         let previousNetworkGen = networkGeneration
 
@@ -3673,10 +3722,10 @@ struct ContentView: View {
                 GridRow {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("绕过 TUN 网段").font(.system(size: 13, weight: .semibold))
+                            Text("绕过 TUN · 企业 VPN").font(.system(size: 13, weight: .semibold))
                             Text(routeExcludeSummary)
                                 .font(.system(size: 11))
-                                .foregroundStyle(!model.routeExcludeError.isEmpty ? Palette.danger : ((model.serviceReady && !model.supportsRouteExclude) || model.routeExcludePending ? Palette.warning : Palette.text2))
+                                .foregroundStyle(!model.routeExcludeError.isEmpty ? Palette.danger : (routeWarning ? Palette.warning : Palette.text2))
                                 .lineLimit(1).truncationMode(.tail)
                         }
                         Spacer(minLength: 8)
@@ -3684,7 +3733,7 @@ struct ContentView: View {
                             .disabled(model.busy || model.recoveryNeeded)
                     }.padding(.horizontal, 16).padding(.vertical, 11)
                         .frame(maxWidth: .infinity, alignment: .leading).gridCellColumns(2)
-                        .help("对字面 IPv4 目标在内核路由层绕过 utun78，适合追加企业 VPN 网关等公网 IPv4 网段。fake-IP 域名流量仍按当前 DNS 配置处理。")
+                        .help("支持 VPN 网关完整域名、IPv4 地址和网段。仅指定的网关域名使用真实地址，其他域名仍按原配置解析。")
                 }
             }.background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.border))
@@ -3697,6 +3746,11 @@ struct ContentView: View {
         } message: { Text("需要先退出 Chrome 才能修改语言，改完会重新打开并恢复标签页。未保存的网页表单内容可能丢失。") }
     }
 
+    private var routeWarning: Bool {
+        model.routeExcludePending || (model.running && model.stateKnown && !model.vpnGatewayWarning.isEmpty)
+            || (model.serviceReady && (!model.supportsRouteExclude || (!model.routeExcludeGateways.isEmpty && !model.supportsVPNGateway)))
+    }
+
     private var routeExcludeSummary: String {
         if !model.routeExcludeError.isEmpty {
             return "配置文件存在错误，请点击编辑修复"
@@ -3706,12 +3760,28 @@ struct ContentView: View {
             return "需重装网络服务以启用内置私网与企业 VPN 绕过"
         }
 
+        if model.serviceReady && !model.supportsVPNGateway && !model.routeExcludeGateways.isEmpty {
+            return "需更新网络服务以启用 VPN 网关域名"
+        }
+
         if model.routeExcludePending {
             return "配置已修改，尚未应用到当前连接"
         }
 
+        if model.running && model.stateKnown && !model.vpnGatewayWarning.isEmpty {
+            return model.vpnGatewayWarning
+        }
+
+        if let first = model.routeExcludeGateways.first {
+            if model.running && model.stateKnown && model.serviceReady && !model.vpnGatewayVerified {
+                return "网关已配置，等待核对系统 DNS 和路由"
+            }
+
+            return "\(model.routeExcludeGateways.count) 个 VPN 网关 · \(model.routeExcludeCustom.count) 条自定义网段 · \(first)"
+        }
+
         if model.routeExcludeCustom.isEmpty {
-            return "内置 5 段私网已默认绕过，适用于字面 IPv4 路由"
+            return "内置私网已绕过，可添加 VPN 网关域名或 IPv4 网段"
         }
 
         let preview = model.routeExcludeCustom.prefix(2).joined(separator: "、")
@@ -3854,7 +3924,7 @@ struct WhitelistView: View {
     }
 }
 
-/// 绕过 TUN 网段（企业 VPN 共存）编辑器：顶部只读展示内置私网基线，主体保留 `#` 注释编辑独立配置文件。
+/// 在原配置文件中编辑手动网段和网关域名，运行时 IP 单独展示，避免写回旧地址。
 struct RouteExcludeView: View {
     @ObservedObject var model: Model
     @Environment(\.dismiss) private var dismiss
@@ -3870,6 +3940,11 @@ struct RouteExcludeView: View {
         loading || loadedRevision == nil || (!loadError.isEmpty && text == loadedText)
     }
 
+    private var canRefreshGateways: Bool {
+        model.running && model.stateKnown && model.serviceReady
+            && model.supportsVPNGateway && !model.vpnGatewayAddresses.isEmpty
+    }
+
     private var nonCommentLineCount: Int {
         text.components(separatedBy: .newlines).filter { line in
             let body = line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
@@ -3881,13 +3956,23 @@ struct RouteExcludeView: View {
         if loading { return "正在读取配置文件…" }
         if loadedRevision == nil { return "只读预览" }
 
-        return "当前 \(nonCommentLineCount) 行条目（上限 \(model.routeExcludeLimit) 条自定义）"
+        return "已填写 \(nonCommentLineCount) 行"
+    }
+
+    private var gatewayDetails: String {
+        model.vpnGatewayAddresses.keys.sorted().map { host in
+            let ips = model.vpnGatewayAddresses[host, default: []].joined(separator: "、")
+            let old = model.vpnGatewayRetained[host, default: []].joined(separator: "、")
+            let detail = "\(host)  →  \(ips)"
+
+            return old.isEmpty ? detail : "\(detail)\n旧连接保留路由  \(old)"
+        }.joined(separator: "\n")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("绕过 TUN 网段（企业 VPN 共存）").font(.title2.bold())
-            Text("字面 IPv4 目标网段在系统内核路由层直接绕过 utun78，不经过本应用代理。fake-IP 域名流量仍按当前 DNS 配置处理。")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("绕过 TUN · 企业 VPN").font(.title2.bold())
+            Text("填写 VPN 登录地址中的域名，连接时自动解析真实 IPv4 并绕过 TUN。无需填写协议、端口或路径。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 6) {
@@ -3905,21 +3990,41 @@ struct RouteExcludeView: View {
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("自定义扩展（仅 IPv4 / CIDR，支持 # 注释，上限 \(model.routeExcludeLimit) 条）：")
+                Text("每行一个网关域名（最多 \(vpnGatewayLimit) 个）或 IPv4 / CIDR（最多 \(model.routeExcludeLimit) 条），支持 # 注释")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 TextEditor(text: $text)
-                    .font(.system(size: 13, design: .monospaced)).frame(height: 200)
+                    .font(.system(size: 13, design: .monospaced)).frame(height: 152)
                     .scrollContentBackground(.hidden).padding(6)
                     .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
                     .disabled(loading || loadedRevision == nil || model.busy)
             }
 
-            Text("建议先连接 EasyConnect，再连接本应用。直连白名单只能补充网关连接路径，无法解决企业域名的 fake-IP 解析问题。")
+            Text("例如 vpn.example.com 或 58.60.63.50/32。只填写专用网关，所有应用访问相同 IP 时都会绕过 TUN；若公司内网网关解析到 100.64.0.0/10，把对应 IP 或网段写在此处即可放行。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
+            if model.serviceReady && !model.supportsVPNGateway {
+                Text("使用网关域名前请先更新配套网络服务。").font(.caption).foregroundStyle(Palette.warning)
+            }
+
+            if model.running && model.stateKnown && model.serviceReady && !model.vpnGatewayAddresses.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(model.vpnGatewayVerified ? "网关 DNS 与路由已核对" : "网关 DNS 与路由待核对",
+                          systemImage: model.vpnGatewayVerified ? "checkmark.circle" : "clock")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(model.vpnGatewayVerified ? Palette.text : Palette.warning)
+                    ScrollView {
+                        Text(gatewayDetails).font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: model.vpnGatewayAddresses.count == 1 && model.vpnGatewayRetained.isEmpty ? 36 : 64)
+                    if !model.vpnGatewayWarning.isEmpty {
+                        Text(model.vpnGatewayWarning).font(.caption).foregroundStyle(Palette.warning)
+                    }
+                }
+            }
+
             if model.running {
-                Label("若保存后生效的网段发生变化，应用会重载配置并断开本应用管理的所有连接。下载和 SSH 会话可能中断。", systemImage: "exclamationmark.triangle.fill")
+                Label("更新网关后，旧地址保留到断开或删除该域名。重载配置可能中断下载和 SSH 会话。", systemImage: "exclamationmark.triangle.fill")
                     .font(.callout).foregroundStyle(Palette.warning).fixedSize(horizontal: false, vertical: true)
             }
 
@@ -3928,31 +4033,51 @@ struct RouteExcludeView: View {
             }
 
             HStack {
+                let promoteRefresh = canRefreshGateways && model.vpnGatewayPending && text == loadedText
                 Button("在访达中显示") { revealConfigFile() }.disabled(loading)
                 Text(editorStatus).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("保存") {
-                    guard let loadedRevision else { return }
-
-                    loadError = ""
-                    saveError = ""
-                    model.setRouteExclude(text, revision: loadedRevision) { ok in
-                        if ok {
-                            dismiss()
-                            return
-                        }
-
-                        // 只展示本次保存的错误，重新打开后不再沿用旧草稿的冲突提示。
-                        saveError = model.routeExcludeSaveError ?? model.message
+                if canRefreshGateways {
+                    if promoteRefresh {
+                        Button("更新网关地址") { submit(refreshGateways: true) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(saveDisabled)
+                    } else {
+                        Button("更新网关地址") { submit(refreshGateways: true) }
+                            .disabled(saveDisabled)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(saveDisabled)
+                if promoteRefresh {
+                    Button("保存") { submit(refreshGateways: false) }
+                        .disabled(saveDisabled)
+                } else {
+                    Button("保存") { submit(refreshGateways: false) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(saveDisabled)
+                }
             }.disabled(model.busy)
         }
-        .padding(24).frame(width: 520)
+        .padding(24).frame(width: 580)
         .onAppear { reloadFromDisk() }
+    }
+
+    /// 提交当前配置草稿；点击「更新网关地址」时显式强制从物理网卡重新解析。
+    /// - Parameter refreshGateways: 是否强制轮换已绑定的网关地址。
+    private func submit(refreshGateways: Bool) {
+        guard let loadedRevision else { return }
+
+        loadError = ""
+        saveError = ""
+        model.setRouteExclude(text, revision: loadedRevision, refreshGateways: refreshGateways) { ok in
+            if ok {
+                dismiss()
+                return
+            }
+
+            // 只展示本次保存的错误，重新打开后不再沿用旧草稿的冲突提示。
+            saveError = model.routeExcludeSaveError ?? model.message
+        }
     }
 
     /// 打开弹窗时一并记录原文和版本，超限或读取失败时保持只读。

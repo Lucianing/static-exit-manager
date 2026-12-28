@@ -7,6 +7,7 @@ import SystemConfiguration
 struct PhysicalNetworkSnapshot: Equatable {
     let hasPhysicalIPv4: Bool
     let fingerprint: String
+    var primaryInterface = ""
 }
 
 /// 触发物理网络环境变更处理的原因。
@@ -91,7 +92,8 @@ func parsePhysicalNetworkSnapshot(
 
     return PhysicalNetworkSnapshot(
         hasPhysicalIPv4: true,
-        fingerprint: "\(primary)|\(router)|\(sortedPairs)"
+        fingerprint: "\(primary)|\(router)|\(sortedPairs)",
+        primaryInterface: useGlobalPrimary || sortedNames.count == 1 ? primary : ""
     )
 }
 
@@ -151,8 +153,10 @@ private struct AutoRelaySnapshot {
     var linkState: LinkState = .inactive
     var tunHealthy = false
     var hasPhysicalIPv4 = false
+    var gateways = VPNGatewaySession()
 
     /// 输出 `status` 与 `auto_relay_status` 共用的链路与自动选点摘要字段。
+    /// - Returns: 不含控制密钥及节点凭据的运行状态字典。
     func summaryFields() -> [String: Any] {
         let exposed = state == .ready || state == .degraded
         let delayValue: Any = exposed ? (activeRelayDelayMs.map { $0 as Any } ?? NSNull()) : NSNull()
@@ -169,7 +173,13 @@ private struct AutoRelaySnapshot {
             "network_generation": networkGeneration,
             "selection_version": selectionVersion,
             "link_state": linkState.rawValue,
-            "tun_healthy": tunHealthy
+            "tun_healthy": tunHealthy,
+            "vpn_gateway_addresses": gateways.addresses,
+            "vpn_gateway_retained": gateways.retained,
+            "vpn_gateway_private_cidrs": gateways.extraPrivateCIDRs,
+            "vpn_gateway_pending": gateways.pending,
+            "vpn_gateway_verified": gateways.verified && tunHealthy && hasPhysicalIPv4,
+            "vpn_gateway_warning": gateways.warning
         ]
     }
 }
@@ -238,6 +248,14 @@ private final class BatchProbeCollector {
     }
 }
 
+/// 仅保留上一次运行的受限配置，客户端只能用对应的服务代次请求恢复。
+private struct GatewayRollback {
+    let generation: String
+    let config: [String: Any]
+    let plan: AutoRelayPlan?
+    let gateways: VPNGatewaySession
+}
+
 final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDelegate {
     let queue = DispatchQueue(label: "local.staticexit.network.operations")
     private let pathMonitorQueue = DispatchQueue(label: "local.staticexit.network.path")
@@ -301,6 +319,8 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     private var offlineObservedSinceCommit = false
     private var lastTickWallDate = Date()
     private var lastTickUptime = ProcessInfo.processInfo.systemUptime
+    private var gateways = VPNGatewaySession()
+    private var gatewayRollback: GatewayRollback?
 
     private static let autoControlTimeout: TimeInterval = 1.0
     private static let autoProbeCurlMaxTime: TimeInterval = 6.5
@@ -320,7 +340,11 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         self.policy = policy; self.requirement = requirement; super.init()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [weak self] in self?.refresh() }
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.refresh()
+            self.checkVPNGatewaysIfDue()
+        }
         timer.resume(); self.timer = timer
         startPhysicalNetworkMonitoring()
         // 服务重启（含重启电脑）时不会有本服务的内核在运行，遗留的时区修改一律恢复。
@@ -394,11 +418,50 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     try self.setTimezone(name)
                     value = self.status()
                 case "restore_timezone": self.restoreTimezone(); value = self.status()
-                case "start", "apply":
+                case "start", "apply", "refresh_gateways":
+                    guard Set(request.keys).isSubset(of: ["op", "config", "gateway_private_cidrs"]) else {
+                        throw NetworkFailure.message("请求参数不受支持。")
+                    }
                     guard let raw = request["config"] as? [String: Any] else { throw NetworkFailure.message("缺少配置。") }
-                    var (config, plan) = try restrictedConfigurationWithPlan(raw)
+                    var (config, plan, hosts) = try restrictedConfigurationWithPlan(raw)
+                    let extraPrivateCIDRs = try validatedVPNGatewayPrivateCIDRs(request["gateway_private_cidrs"])
                     config["secret"] = self.controllerSecret
-                    try self.apply(config, plan: plan); value = self.status()
+
+                    // 切换节点、订阅或白名单不会顺带接受物理 DNS 中的新地址。
+                    let hasGateway = !self.gateways.addresses.isEmpty || !hosts.isEmpty
+                    let wasRunning = self.child > 0
+                    do {
+                        let next = try self.gateways.preparing(
+                            hosts, refresh: op == "refresh_gateways", extraPrivateCIDRs: extraPrivateCIDRs
+                        ) {
+                            try resolveVPNGateways($0, interface: self.gatewayInterface())
+                        }
+
+                        if !hosts.isEmpty {
+                            config = try pinVPNGateways(
+                                next.addresses, in: config, retaining: next.retained,
+                                extraPrivateCIDRs: extraPrivateCIDRs
+                            )
+                        }
+
+                        try self.apply(config, plan: plan, gateways: next)
+                    } catch {
+                        // 原进程仍在时已完成内部回滚，启动失败时则已停止新内核。原连接丢失需保留恢复记录。
+                        guard hasGateway, wasRunning == (self.child > 0) else { throw error }
+
+                        reply(jsonData(["ok": false, "gateway_rejected": true, "error": error.localizedDescription]))
+                        return
+                    }
+
+                    value = self.status()
+                case "restore_runtime":
+                    guard Set(request.keys) == ["op", "generation"], let id = request["generation"] as? String,
+                          !id.isEmpty, self.child > 0 else {
+                        throw NetworkFailure.message("缺少可恢复的运行配置代次。")
+                    }
+
+                    try self.restoreRuntime(id)
+                    value = self.status()
                 case "recheck_auto_relay":
                     guard Set(request.keys) == Set(["op"]) else { throw NetworkFailure.message("请求参数不受支持。") }
                     self.handleManualRecheck()
@@ -424,6 +487,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         }
     }
 
+    /// 处理服务计时器与请求前的进程状态，休眠恢复后由物理网络事件重新核对网关。
     func refresh() {
         let nowWall = Date()
         let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -438,6 +502,8 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 child = 0
                 active = nil
                 activePlan = nil
+                gateways = VPNGatewaySession()
+                gatewayRollback = nil
                 lastError = "内核已经退出，连接已停止。请检查线路后重新连接。"
                 invalidateAutoRelaySession(resetToInactive: true)
                 restoreTimezone()
@@ -455,6 +521,138 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 self.setHasPhysicalIPv4(snapshot.hasPhysicalIPv4)
                 self.lastObservedPhysicalSnapshot = snapshot
                 self.scheduleEnvironmentChange(snapshot: snapshot, reason: .wake)
+            }
+        }
+    }
+
+    /// 获取当前默认物理接口，不能用未限定接口的系统解析器回查自身的 Fake-IP。
+    /// - Returns: 物理接口索引，主接口不明确时返回 0 并由解析器拒绝查询。
+    private func gatewayInterface() -> UInt32 {
+        let name = pathMonitorQueue.sync { readPhysicalNetworkSnapshot().primaryInterface }
+
+        if !name.isEmpty { return if_nametoindex(name) }
+
+        // 多网卡且全局主接口暂为虚拟接口时，只接受系统默认路由明确选出的物理接口。
+        let fallback = routeInterface("default")
+        guard !fallback.isEmpty, !isIgnoredPhysicalInterface(fallback) else { return 0 }
+
+        return if_nametoindex(fallback)
+    }
+
+    /// 使用系统默认解析范围验证绑定结果，逐个核对实际内核路由。
+    /// - Parameters:
+    ///   - session: 本次要核对的网关及旧连接保护地址。
+    ///   - afterReload: 热重载后给系统缓存的旧记录留出失效时间。
+    ///   - previousPrivateIPs: 热重载前 Mihomo 已发布的旧私网 IP，缓存期内须等待刷新。
+    /// - Throws: 系统仍返回 Fake-IP、未放行公网地址或路由落回本应用时抛出失败原因。
+    private func verifyGatewayPaths(_ session: VPNGatewaySession, afterReload: Bool = false,
+                                    previousPrivateIPs: Set<String> = []) throws {
+        guard !session.addresses.isEmpty else { return }
+
+        let hosts = session.addresses.keys.sorted()
+        let deadline = ProcessInfo.processInfo.systemUptime + (afterReload ? 11 : 0)
+        var delay = 0.25
+        var observedIPs = Set<String>()
+        while true {
+            var checkedAt: TimeInterval?
+            do {
+                let resolved = try systemGatewayIPv4(hosts)
+                let now = ProcessInfo.processInfo.systemUptime
+                checkedAt = now
+                let cacheExpired = !afterReload || now >= deadline
+                observedIPs = try session.verifyDNS(
+                    resolved,
+                    allowExternalPrivate: true,
+                    stalePrivateIPs: cacheExpired ? [] : previousPrivateIPs
+                )
+                break
+            } catch {
+                // 复用本次核对时刻判断截止时间，避免核对期间跨过 deadline 而跳过最终放行检查。
+                let remaining = deadline - (checkedAt ?? ProcessInfo.processInfo.systemUptime)
+                guard remaining > 0 else { throw error }
+
+                Thread.sleep(forTimeInterval: min(remaining, delay))
+                delay = min(4, delay * 2)
+            }
+        }
+
+        // 路由查找与 DNS 缓存过期无关，放在重试循环外执行，并一并核对企业 Split-DNS 返回的私网 IP。
+        try session.verifyRoutes(including: observedIPs, routeInterface)
+    }
+
+    /// 提取指定会话当前已绑定的合法私网 IPv4 集合，供重载或回滚缓存失效期比对。
+    /// - Parameter session: 目标网关会话。
+    /// - Returns: 落入 RFC 1918 或该会话允许的 `100.64.0.0/10` 内的 IPv4 集合。
+    private func privateIPs(in session: VPNGatewaySession) -> Set<String> {
+        Set(session.addresses.values.joined()).filter {
+            isPrivateGatewayIPv4($0, extraPrivateCIDRs: session.extraPrivateCIDRs)
+        }
+    }
+
+    /// 物理网络与 TUN 均恢复后即可检查网关，不等待中转选点或出口验证。
+    private func checkVPNGatewaysIfDue() {
+        // 中转暂不可达时会进入 waiting，但 tunHealthy 仍为 true（TUN 异常进入的 waiting 由 tunHealthy 排除）。
+        guard child > 0, !gateways.addresses.isEmpty, tunHealthy,
+              [.ready, .recovering, .waiting].contains(linkState),
+              ProcessInfo.processInfo.systemUptime >= gateways.checkAt, currentHasPhysicalIPv4() else { return }
+
+        let current = gateways
+        let configGen = configGeneration
+        let netGen = networkGeneration
+        let interface = gatewayInterface()
+        let retryAt = ProcessInfo.processInfo.systemUptime + 60
+        gateways.checkAt = retryAt
+
+        // 物理 DNS 轮换和当前绑定的实际可用性分开判断，任一失败都不重载连接。
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let result = Result { () throws -> VPNGatewayAnswers in
+                let answers = try resolveVPNGateways(current.addresses.keys.sorted(), interface: interface)
+                _ = try validatedVPNGatewayRoutes(answers.addresses, extraPrivateCIDRs: current.extraPrivateCIDRs)
+                return answers
+            }
+            let paths = Result {
+                try self.verifyGatewayPaths(
+                    current,
+                    afterReload: current.waitForReloadCache,
+                    previousPrivateIPs: current.stalePrivateIPs
+                )
+            }
+
+            self.queue.async { [weak self] in
+                // 自愈重载不会改变配置代次，但会重置复查时间。过期的结果不能覆盖新一轮检查。
+                guard let self, self.child > 0, self.configGeneration == configGen, self.gateways.checkAt == retryAt,
+                      self.networkGeneration == netGen, self.tunHealthy, self.currentHasPhysicalIPv4(),
+                      [.ready, .recovering, .waiting].contains(self.linkState) else { return }
+
+                self.gateways.waitForReloadCache = false
+                self.gateways.stalePrivateIPs.removeAll()
+
+                var messages: [String] = []
+                do {
+                    let answers = try result.get()
+                    self.gateways.pending = answers.addresses != current.addresses
+                    self.gateways.checkAt = ProcessInfo.processInfo.systemUptime + answers.refreshAfter
+                } catch {
+                    // 保留解析或策略拒绝的具体原因，同时说明当前仍沿用原地址。
+                    messages.append("\(error.localizedDescription) 当前保留原地址，稍后重试。")
+                }
+
+                switch paths {
+                case .success:
+                    self.gateways.verified = true
+                case .failure(let error):
+                    self.gateways.verified = false
+                    self.gateways.checkAt = ProcessInfo.processInfo.systemUptime + 60
+                    messages.append(error.localizedDescription)
+                }
+
+                if self.gateways.pending {
+                    messages.append("网关 IP 已变化，请更新网关地址或重新连接。")
+                }
+
+                self.gateways.warning = messages.joined(separator: " ")
+                self.syncSnapshot()
             }
         }
     }
@@ -535,8 +733,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         var value: [String: Any] = [
             "running": child > 0, "tun": routed, "state_known": true, "service_status": "enabled", "mixed_port": 17896,
             "pid": Int(child), "service_pid": Int(getpid()), "timezone": timezoneOverride ?? "",
-            "capabilities": [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability],
-            "service_error": serviceError
+            "capabilities": [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability, vpnGatewayCapability],
+            "service_error": serviceError,
+            "rollback_generation": gatewayRollback?.generation ?? ""
         ]
         for (key, item) in currentAutoRelaySnapshot().summaryFields() {
             value[key] = item
@@ -545,6 +744,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     }
 
     /// 读取锁保护的内存摘要，供 `auto_relay_status` 与 `recheck_auto_relay` 返回。
+    /// - Returns: 当前能力列表及最近一次发布的状态。
     private func autoRelayStatusResponse() -> [String: Any] {
         snapshotLock.lock()
         let current = snapshot
@@ -555,12 +755,13 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         value["running"] = current.running
         value["state_known"] = true
         value["service_status"] = "enabled"
-        value["capabilities"] = [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability]
+        value["capabilities"] = [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability, vpnGatewayCapability]
         return value
     }
 
     /// 构造当前串行队列状态的只读快照（仅在 `queue` 内调用）。
     /// - Parameter hasPhysicalIPv4: 调用方已持有 `snapshotLock` 时传入最新值，避免重复加锁。
+    /// - Returns: 当前服务代次的线路与网关状态。
     private func currentAutoRelaySnapshot(hasPhysicalIPv4: Bool? = nil) -> AutoRelaySnapshot {
         let isRunning = child > 0
         let isAuto = isRunning && activePlan != nil
@@ -580,7 +781,8 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             selectionVersion: isAuto ? selectionVersion : 0,
             linkState: isRunning ? linkState : .inactive,
             tunHealthy: isRunning ? tunHealthy : false,
-            hasPhysicalIPv4: hasPhysicalIPv4 ?? currentHasPhysicalIPv4()
+            hasPhysicalIPv4: hasPhysicalIPv4 ?? currentHasPhysicalIPv4(),
+            gateways: isRunning ? gateways : VPNGatewaySession()
         )
     }
 
@@ -600,6 +802,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             || previous.state != next.state
             || previous.linkState != next.linkState
             || previous.tunHealthy != next.tunHealthy
+            || previous.gateways.verified != next.gateways.verified
+            || previous.gateways.pending != next.gateways.pending
+            || previous.gateways.warning != next.gateways.warning
         if changed && (previous.running || next.running) {
             notify_post(networkStateChangedNotification)
         }
@@ -975,6 +1180,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         do {
             _ = try api("/configs?force=true", body: ["path": activePath])
             try waitReady()
+            gateways.verified = false
+            gateways.checkAt = .infinity
+
             if let plan {
                 try ensureDefaultRejectBlocked(plan: plan)
                 // 原地重载会把外层重置为 REJECT，同步清掉旧选择避免保活误测已断开的节点。
@@ -1015,6 +1223,10 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             syncSnapshot()
             return
         }
+
+        // 旧网络的核对结果不能用于新网络；无论离线或在线，均等 TUN/DNS 健康复查通过后再触发网关复查。
+        gateways.verified = false
+        gateways.checkAt = .infinity
 
         let wasOffline = linkState == .offline
         let isAuto = activePlan != nil
@@ -1086,6 +1298,8 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
 
         // 递增网络代次并标为非健康，作废冲突前回调并促使客户端在恢复后重新静默核验出口。
         networkGeneration += 1
+        gateways.verified = false
+        gateways.checkAt = .infinity
         tunHealthy = false
         cancelAllProbesAndTimers()
         networkConfirmedOnCurrentGen = false
@@ -1217,7 +1431,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             return
         }
 
-        // 情况 C：路由与本机 fake-ip DNS 均正常，直接转入步骤 4 探活。
+        // 情况 C：路由与本机 fake-ip DNS 均正常，立刻触发网关复查并转入步骤 4 探活。
         if routeIface == "utun78" && dnsOk {
             tunHealthy = true
             linkState = .recovering
@@ -1226,6 +1440,12 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             }
             cancelTunBackoffTimer()
             syncSnapshot()
+
+            if !gateways.addresses.isEmpty {
+                gateways.checkAt = 0
+                checkVPNGatewaysIfDue()
+            }
+
             launchStep4Probe(configGen: configGen, netGen: netGen)
             return
         }
@@ -2727,8 +2947,13 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         return (output.data.prefix(upTo: separator), code, task.terminationStatus)
     }
 
-    func routeInterface() -> String {
-        let text = String(data: (try? command("/sbin/route", ["-n", "get", "1.1.1.1"], timeout: 2)) ?? Data(), encoding: .utf8) ?? ""
+    /// 仅读取系统为指定目的地选择的出口，不发送业务报文。
+    /// - Parameter target: 已校验的网关 IPv4、默认路由或既有 TUN 探活地址。
+    /// - Returns: 路由接口名，查询失败或不可达时返回空字符串。
+    func routeInterface(_ target: String = "1.1.1.1") -> String {
+        let text = String(data: (try? command("/sbin/route", ["-n", "get", target], timeout: 2)) ?? Data(), encoding: .utf8) ?? ""
+        guard !text.contains("REJECT"), !text.contains("BLACKHOLE") else { return "" }
+
         return text.split(separator: "\n").first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") })?.split(separator: ":").last?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 
@@ -2891,13 +3116,81 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
         return path
     }
-    func apply(_ config: [String: Any], plan: AutoRelayPlan?) throws {
+
+    /// 恢复特权服务持有的精确运行快照，禁止从客户端传入 hosts 或再次查询物理 DNS。
+    /// - Parameter generation: 事务开始前的服务实例与配置代次。
+    /// - Throws: 目标已过期或内核恢复失败时保留后端的待恢复记录。
+    private func restoreRuntime(_ generation: String) throws {
+        if currentAutoRelaySnapshot().configGenerationID == generation { return }
+        guard let saved = gatewayRollback, saved.generation == generation else {
+            throw NetworkFailure.message("网关运行快照已失效，未覆盖当前连接。")
+        }
+
+        try apply(saved.config, plan: saved.plan, gateways: saved.gateways, restoring: true)
+    }
+
+    /// 在发布新线路代次之前一并切换网关状态，恢复的快照在后台重新核对。
+    /// - Parameters:
+    ///   - config: 内核刚加载的配置。
+    ///   - plan: 自动模式的选点计划，手动模式为空。
+    ///   - session: 与运行配置对应的网关会话。
+    ///   - restoring: 是否正在恢复先前运行的快照。
+    ///   - rolledBackPrivateIPs: 被回滚配置此前发布过的私网 IP，供恢复后首次复核避开 10 秒旧缓存。
+    /// - Throws: 自动选点默认阻断状态检查失败时中止激活。
+    private func activateRuntime(_ config: [String: Any], plan: AutoRelayPlan?,
+                                 session: VPNGatewaySession, restoring: Bool,
+                                 rolledBackPrivateIPs: Set<String> = []) throws {
+        gateways = session
+        gateways.verified = !restoring && !session.addresses.isEmpty
+        if restoring {
+            gateways.checkAt = 0
+            gateways.waitForReloadCache = !session.addresses.isEmpty
+            gateways.stalePrivateIPs = rolledBackPrivateIPs
+        } else {
+            gateways.waitForReloadCache = false
+            gateways.stalePrivateIPs.removeAll()
+            if !session.addresses.isEmpty {
+                // 非恢复路径已通过 verifyGatewayPaths；若原会话存在非变更类复查告警，立即安排后台复核物理 DNS。
+                if !session.pending && !session.warning.isEmpty {
+                    gateways.checkAt = 0
+                }
+
+                gateways.warning = session.pending ? "网关 IP 已变化，请更新网关地址或重新连接。" : ""
+            }
+        }
+
+        guard let plan else {
+            activateManualSession(config: config)
+            return
+        }
+
+        try ensureDefaultRejectBlocked(plan: plan)
+        startAutoRelaySession(plan: plan)
+    }
+
+    /// 应用内核配置并在原连接上保留一份可用的网关快照。
+    /// - Parameters:
+    ///   - config: 已校验并合并网关路由的受限配置。
+    ///   - plan: 自动选点计划，手动模式为空。
+    ///   - next: 与候选配置配对的网关会话。
+    ///   - restoring: 恢复原配置时先还原绑定，DNS 和路由交给后台复核。
+    /// - Throws: 候选校验、应用或路径核对失败时抛出错误。
+    private func apply(_ config: [String: Any], plan: AutoRelayPlan?, gateways next: VPNGatewaySession,
+                       restoring: Bool = false) throws {
         let candidate = try writeConfig(config, name: "candidate.json")
         _ = try command(core, ["-t", "-d", runtime.path, "-f", candidate.path])
 
+        let oldGateways = gateways
+        let previousPrivateIPs = privateIPs(in: oldGateways)
+        var backup: GatewayRollback?
         if child > 0 {
             let previous = active
             let previousPlan = activePlan
+            if let previous, !oldGateways.addresses.isEmpty || !next.addresses.isEmpty {
+                backup = GatewayRollback(generation: currentAutoRelaySnapshot().configGenerationID,
+                                         config: previous, plan: previousPlan, gateways: oldGateways)
+            }
+
             // 重载前先作废旧代次并清理在途自动任务，避免旧写入与重载交错。
             activePlan = nil
             invalidateAutoRelaySession(resetToInactive: false)
@@ -2906,15 +3199,17 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 _ = try api("/configs?force=true", body: ["path": candidate.path])
                 active = config
                 try waitReady()
+                if !restoring {
+                    try verifyGatewayPaths(next, afterReload: true, previousPrivateIPs: previousPrivateIPs)
+                }
+
                 _ = try writeConfig(config, name: "active.json")
                 if shouldCloseConnections(previous: previous, next: config) { closeConnections() }
 
-                if let plan {
-                    try ensureDefaultRejectBlocked(plan: plan)
-                    startAutoRelaySession(plan: plan)
-                } else {
-                    activateManualSession(config: config)
-                }
+                try activateRuntime(
+                    config, plan: plan, session: next, restoring: restoring,
+                    rolledBackPrivateIPs: restoring ? previousPrivateIPs : []
+                )
             } catch {
                 if let previous {
                     do {
@@ -2923,14 +3218,11 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                         active = previous
                         activePlan = nil
                         try waitReady()
-                        _ = try? writeConfig(previous, name: "active.json")
-
-                        if let previousPlan {
-                            try ensureDefaultRejectBlocked(plan: previousPlan)
-                            startAutoRelaySession(plan: previousPlan)
-                        } else {
-                            activateManualSession(config: previous)
-                        }
+                        _ = try writeConfig(previous, name: "active.json")
+                        try activateRuntime(
+                            previous, plan: previousPlan, session: oldGateways, restoring: true,
+                            rolledBackPrivateIPs: privateIPs(in: next)
+                        )
                     } catch {
                         try? stop()
                         throw NetworkFailure.message("配置应用及恢复均失败，已停止本应用的连接。")
@@ -2948,20 +3240,20 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
 
             do {
                 try waitReady()
-                if let plan {
-                    try ensureDefaultRejectBlocked(plan: plan)
-                    startAutoRelaySession(plan: plan)
-                } else {
-                    activateManualSession(config: config)
-                }
+                try verifyGatewayPaths(next, afterReload: true)
+
+                try activateRuntime(config, plan: plan, session: next, restoring: false)
             } catch {
                 try? stop()
                 throw error
             }
         }
 
+        // 只在应用成功后替换快照。后端验证失败时仍能恢复此前的真实地址和路由。
+        gatewayRollback = backup
         lastError = ""
     }
+
     func spawnCore(_ path: URL) throws {
         var actions: posix_spawn_file_actions_t?; posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }
@@ -3002,6 +3294,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         }
         throw NetworkFailure.message("内核尚未就绪。")
     }
+    /// 停止内核并释放仅对本次连接有效的网关地址和回滚快照。
     func stop() throws {
         activePlan = nil
         invalidateAutoRelaySession(resetToInactive: true, sync: false)
@@ -3016,6 +3309,8 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             if child > 0 { kill(pid, SIGKILL); var state: Int32 = 0; waitpid(pid, &state, 0); child = 0 }
         }
         active = nil; lastError = ""
+        gateways = VPNGatewaySession()
+        gatewayRollback = nil
         restoreTimezone()
         try? FileManager.default.removeItem(at: runtime.appendingPathComponent("controller.sock"))
         syncSnapshot()

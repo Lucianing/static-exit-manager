@@ -3,8 +3,8 @@
 # 用法：./build.sh [目标目录]，默认安装到 /Applications。
 set -eu
 cd "$(dirname "$0")"
-VERSION=0.3.23
-BUILD=28
+VERSION=0.3.24
+BUILD=29
 DEST="${1:-/Applications}"
 POLICY="/Library/Application Support/StaticExitManagerService/policy.json"
 
@@ -71,9 +71,9 @@ APP="$STAGE/静态出口管理器个人版.app"
 RES="$APP/Contents/Resources"
 mkdir -p "$APP/Contents/MacOS" "$RES/geodata" "$RES/service" "$RES/pylib"
 cp App.swift "$STAGE/main.swift"
-swiftc -swift-version 5 -O -framework SwiftUI -framework Security "$STAGE/main.swift" ServiceClient.swift ServiceProtocol.swift -o "$APP/Contents/MacOS/StaticExitManager"
+swiftc -disable-sandbox -swift-version 5 -O -framework SwiftUI -framework Security "$STAGE/main.swift" ServiceClient.swift ServiceProtocol.swift -o "$APP/Contents/MacOS/StaticExitManager"
 cp Helper.swift "$STAGE/main.swift"
-swiftc -swift-version 5 -O -framework Foundation -framework SystemConfiguration "$STAGE/main.swift" ServiceProtocol.swift NetworkPolicy.swift -o "$RES/service/local.staticexit.network"
+swiftc -disable-sandbox -swift-version 5 -O -framework Foundation -framework SystemConfiguration "$STAGE/main.swift" ServiceProtocol.swift NetworkPolicy.swift VPNGateway.swift -o "$RES/service/local.staticexit.network"
 cp backend.py "$RES/backend.py"
 cp -R vendor/pylib/yaml vendor/pylib/LICENSE-pyyaml "$RES/pylib/"
 # 图标由 make_icon.swift 生成并随源码保存；重新设计后执行 swift make_icon.swift Assets。

@@ -77,11 +77,11 @@ func whitelistDomain(_ rule: String) -> String? {
     return ""
 }
 
-/// 热重载不会断开已建立的连接：分流规则或 TUN 路由排除变化时需要断开旧连接，使新连接按最新规则与路由重建。
+/// 用户改变分流规则或手动网段时清理旧连接，单独轮换网关地址不全局清理连接。
 /// - Parameters:
 ///   - previous: 上一次运行的受限内核配置，首次启动为 nil
 ///   - next: 即将应用的受限内核配置
-/// - Returns: 规则或 `tun.route-exclude-address` 发生变化时返回 true
+/// - Returns: 需要旧连接按新策略重建时返回 true。
 func shouldCloseConnections(previous: [String: Any]?, next: [String: Any]) -> Bool {
     guard let previous,
           let beforeRules = previous["rules"] as? [String],
@@ -95,24 +95,52 @@ func shouldCloseConnections(previous: [String: Any]?, next: [String: Any]) -> Bo
 
     let beforeExclude = (previous["tun"] as? [String: Any])?["route-exclude-address"] as? [String] ?? []
     let afterExclude = (next["tun"] as? [String: Any])?["route-exclude-address"] as? [String] ?? []
-    return beforeExclude != afterExclude
+    guard beforeExclude != afterExclude else { return false }
+
+    // 自动项只增加 /32。同一批 IP 同时写入 hosts，只有这些地址的增删可豁免全局清理。
+    let beforeHosts = previous["hosts"] as? [String: [String]] ?? [:]
+    let afterHosts = next["hosts"] as? [String: [String]] ?? [:]
+    let rotated = Set(beforeHosts.values.joined()).symmetricDifference(afterHosts.values.joined())
+    let changed = Set(beforeExclude).symmetricDifference(afterExclude)
+    return !changed.isSubset(of: rotated.map { $0 + "/32" })
 }
 
-/// 拆出白名单规则与其余规则；其余部分必须正好是三种固定模式之一。
-func splitWhitelist(_ rules: [String]) throws -> (base: [String], whitelist: [String], domains: [String]) {
+/// 拆出网关和白名单，校验剩余规则与固定模式一致。
+/// - Parameter rules: 客户端提交的完整规则数组。
+/// - Returns: 基础规则、全部直连扩展规则、普通白名单域名和精确匹配的 VPN 网关。
+func splitWhitelist(_ rules: [String]) throws -> (base: [String], whitelist: [String], domains: [String], gateways: [String]) {
     guard rules.count >= whitelistIndex else { throw policyFailure("配置不符合静态出口服务的范围。") }
-    var whitelist: [String] = [], domains: [String] = []
+
+    // 网关必须位于局域网规则与普通白名单之间。仅这一小组精确域名允许影响 Fake-IP 和系统路由。
+    var gateways: [String] = []
     var index = whitelistIndex
-    while index < rules.count, let domain = whitelistDomain(rules[index]) {
-        whitelist.append(rules[index]); if !domain.isEmpty { domains.append(domain) }
+    while index < rules.count, rules[index].hasPrefix("DOMAIN,") {
+        let suffixRule = "DOMAIN-SUFFIX," + rules[index].dropFirst("DOMAIN,".count)
+        guard let host = whitelistDomain(suffixRule), !host.isEmpty,
+              rules[index] == "DOMAIN," + host + ",DIRECT",
+              host.split(separator: ".").last?.allSatisfy(\.isNumber) == false,
+              !host.hasSuffix(".lan"), !host.hasSuffix(".local"), gateways.count < vpnGatewayLimit else {
+            throw policyFailure("VPN 网关仅支持最多 \(vpnGatewayLimit) 个完整域名。")
+        }
+
+        gateways.append(host)
         index += 1
     }
+
+    var domains: [String] = []
+    while index < rules.count, let domain = whitelistDomain(rules[index]) {
+        if !domain.isEmpty { domains.append(domain) }
+        index += 1
+    }
+
+    let whitelist = Array(rules[whitelistIndex..<index])
     let base = Array(rules.prefix(whitelistIndex)) + Array(rules.dropFirst(index))
-    guard whitelist.count <= whitelistLimit, Set(whitelist).count == whitelist.count,
+    guard whitelist.count - gateways.count <= whitelistLimit, Set(whitelist).count == whitelist.count,
           [staticExitRules, relayOnlyRules, globalStaticRules].contains(base) else {
         throw policyFailure("配置不符合静态出口服务的范围。")
     }
-    return (base, whitelist, domains)
+
+    return (base, whitelist, domains, gateways)
 }
 
 /// 只接受系统时区库中真实存在的 IANA 名称；格式排除 “..” 与绝对路径，root 服务才会把它交给 systemsetup。
@@ -188,7 +216,7 @@ private struct IPv4Range: Equatable {
 
 /// 严格解析规范 IPv4 CIDR（主机位全为 0、掩码在 `minPrefix...32` 内），拒绝非规范写法与 IPv6。
 /// - Parameters:
-///   - value: 待解析的 CIDR 字符串
+///   - value: 待解析的 CIDR 字符串，如 `58.60.63.50/32`
 ///   - minPrefix: 允许的最小前缀长度，默认使用用户输入下限 `/8`
 /// - Returns: 合法时返回对应 IPv4 闭区间，否则返回 nil
 private func parseStrictIPv4CIDR(_ value: String, minPrefix: Int = routeExcludeMinPrefix) -> IPv4Range? {
@@ -346,6 +374,135 @@ func validatedRouteExcludeAddresses(_ raw: Any?) throws -> [String] {
     }
 
     return collapseIPv4RangesMinPrefix8(builtInRouteExcludeRanges + customRanges)
+}
+
+// 企业内外网可能为同一网关返回不同地址。默认只放行 RFC 1918；100.64.0.0/10 仅在用户显式写入配置时放行。
+private let privateGatewayRanges = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"].compactMap {
+    parseStrictIPv4CIDR($0)
+}
+private let cgnatGatewayRange = parseStrictIPv4CIDR("100.64.0.0/10")!
+private let protectedGatewayRanges = reservedRouteExcludeRanges + builtInRouteExcludeRanges
+
+/// 解析落入 `100.64.0.0/10` 内的规范 IPv4 CIDR，越界或非规范写法返回 nil。
+/// - Parameter cidr: 待解析的 CIDR 字符串。
+/// - Returns: 位于 `100.64.0.0/10` 内的闭区间，否则返回 nil。
+private func parseCGNATRange(_ cidr: String) -> IPv4Range? {
+    guard let range = parseStrictIPv4CIDR(cidr, minPrefix: 10),
+          range.start >= cgnatGatewayRange.start,
+          range.end <= cgnatGatewayRange.end else { return nil }
+
+    return range
+}
+
+/// 校验用户显式允许用于 VPN 网关解析的 `100.64.0.0/10` 网段列表，拒绝越界网段。
+/// - Parameter raw: 请求中的 `gateway_private_cidrs` 原始值；缺省返回空列表。
+/// - Returns: 折叠后的规范 `100.64.0.0/10` 子网列表。
+func validatedVPNGatewayPrivateCIDRs(_ raw: Any?) throws -> [String] {
+    guard let raw else { return [] }
+
+    guard let entries = raw as? [String], entries.count <= routeExcludeCustomLimit else {
+        throw policyFailure("自定义网关私网网段格式无效或超出数量限制。")
+    }
+
+    var ranges: [IPv4Range] = []
+    for entry in entries {
+        guard let range = parseCGNATRange(entry) else {
+            throw policyFailure("自定义网关私网网段仅支持 100.64.0.0/10 内的规范 IPv4 CIDR：\(entry)")
+        }
+
+        ranges.append(range)
+    }
+
+    let collapsed = collapseIPv4RangesMinPrefix8(ranges)
+    guard collapsed.count <= routeExcludeCustomLimit else {
+        throw policyFailure("自定义网关私网网段最多支持 \(routeExcludeCustomLimit) 条。")
+    }
+
+    return collapsed
+}
+
+/// 判断是否由内置 RFC 1918 网段或用户显式允许的 `100.64.0.0/10` 网段覆盖。
+/// - Parameters:
+///   - ip: 网关的点分十进制 IPv4 地址。
+///   - extraPrivateCIDRs: 用户显式配置的 `100.64.0.0/10` 子网列表。
+/// - Returns: 该地址允许经企业内网接口访问时为真。
+func isPrivateGatewayIPv4(_ ip: String, extraPrivateCIDRs: [String] = []) -> Bool {
+    guard let range = parseStrictIPv4CIDR(ip + "/32") else { return false }
+
+    if privateGatewayRanges.contains(where: { $0.start <= range.start && range.start <= $0.end }) {
+        return true
+    }
+
+    // 仅采信落入 100.64.0.0/10 内的用户声明网段，不放开保留段或公网段。
+    return extraPrivateCIDRs.compactMap(parseCGNATRange).contains {
+        $0.start <= range.start && range.start <= $0.end
+    }
+}
+
+/// 校验网关 A 记录，内网地址只用于 DNS 应答，虚拟地址和探活地址仍然拒绝。
+/// - Parameters:
+///   - addresses: 按网关域名分组的解析结果。
+///   - manual: 已绕过的网段，后台仅校验 DNS 结果时可省略。
+///   - extraPrivateCIDRs: 用户显式配置的 `100.64.0.0/10` 网关私网网段。
+/// - Returns: 手动网段未覆盖的公网主机路由，按地址去重排序。
+func validatedVPNGatewayRoutes(_ addresses: [String: [String]], excluding manual: [String] = [],
+                               extraPrivateCIDRs: [String] = []) throws -> [String] {
+    let ips = Set(addresses.values.joined())
+    guard !ips.isEmpty, !addresses.values.contains(where: \.isEmpty), ips.count <= routeExcludeCustomLimit else {
+        throw policyFailure("VPN 网关必须有 IPv4 地址，合计最多支持 \(routeExcludeCustomLimit) 个地址。")
+    }
+
+    let networks = manual.compactMap { parseStrictIPv4CIDR($0) }
+    let allowedPrivate = privateGatewayRanges + extraPrivateCIDRs.compactMap(parseCGNATRange)
+    var routes: [String] = []
+    for ip in ips.sorted() {
+        guard let range = parseStrictIPv4CIDR(ip + "/32") else {
+            throw policyFailure("VPN 网关返回的 IPv4 地址无效。")
+        }
+
+        if allowedPrivate.contains(where: { $0.start <= range.start && range.start <= $0.end }) {
+            continue
+        }
+
+        if protectedGatewayRanges.contains(where: { $0.start <= range.start && range.start <= $0.end }) {
+            throw policyFailure("VPN 网关解析到了虚拟地址、探活地址或保留地址，未应用。")
+        }
+
+        if !networks.contains(where: { $0.start <= range.start && range.start <= $0.end }) {
+            routes.append(ip + "/32")
+        }
+    }
+
+    return routes
+}
+
+/// 把网络服务解析到的地址同时用于 DNS 应答和网关路由，禁止客户端直接提交 hosts。
+/// - Parameters:
+///   - addresses: 物理接口上查询的完整网关域名与 A 记录集合。
+///   - config: 已完成策略重建的内核配置，尚未合入动态地址。
+///   - retained: 同一连接内仍需保护的旧网关地址，仅保留路由。
+///   - extraPrivateCIDRs: 用户显式配置的 `100.64.0.0/10` 网关私网网段。
+/// - Returns: 固定同一批 DNS 和路由地址后的内核配置。
+func pinVPNGateways(_ addresses: [String: [String]], in config: [String: Any],
+                    retaining retained: [String: [String]] = [:],
+                    extraPrivateCIDRs: [String] = []) throws -> [String: Any] {
+    guard var tun = config["tun"] as? [String: Any], let manual = tun["route-exclude-address"] as? [String],
+          var dns = config["dns"] as? [String: Any] else {
+        throw policyFailure("缺少 VPN 网关配置。")
+    }
+
+    // DNS 只发布本次应答，旧 TCP 隧道仍可沿用之前的 /32，手动覆盖的地址无需重复追加。
+    let current = try validatedVPNGatewayRoutes(addresses, excluding: manual, extraPrivateCIDRs: extraPrivateCIDRs)
+    let previous = retained.isEmpty ? [] : try validatedVPNGatewayRoutes(
+        retained, excluding: manual + current, extraPrivateCIDRs: extraPrivateCIDRs
+    )
+    var result = config
+    tun["route-exclude-address"] = manual + current + previous
+    dns["use-hosts"] = true
+    result["hosts"] = addresses
+    result["dns"] = dns
+    result["tun"] = tun
+    return result
 }
 
 private let builtInRouteNames: Set<String> = [
@@ -724,14 +881,14 @@ private func validateAutoRelayTopology(
 
 /// 校验并重建高权限服务可运行的受限内核配置，同时返回自动模式的只读拓扑计划。
 /// - Parameter input: 客户端传入的原始配置字典
-/// - Returns: 规范化后的内核配置字典，以及自动模式对应的 `AutoRelayPlan`（手动模式为 nil）
-func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: [String: Any], autoPlan: AutoRelayPlan?) {
+/// - Returns: 受限内核配置、自动选点计划和连接前需解析的 VPN 网关。
+func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: [String: Any], autoPlan: AutoRelayPlan?, gateways: [String]) {
     let allowed: Set<String> = ["mixed-port", "allow-lan", "bind-address", "external-controller", "secret", "mode", "ipv6", "log-level", "find-process-mode", "geodata-mode", "geo-auto-update", "tcp-concurrent", "unified-delay", "profile", "tun", "dns", "proxies", "proxy-groups", "rules"]
     let safeToken = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
     guard Set(input.keys).isSubset(of: allowed), let token = input["secret"] as? String,
           (32...128).contains(token.utf8.count), token.unicodeScalars.allSatisfy(safeToken.contains),
           let proxies = input["proxies"] as? [[String: Any]], (1...3000).contains(proxies.count),
-          let rules = input["rules"] as? [String], rules.count <= staticExitRules.count + whitelistLimit,
+          let rules = input["rules"] as? [String], rules.count <= staticExitRules.count + whitelistLimit + vpnGatewayLimit,
           let groups = input["proxy-groups"] as? [[String: Any]], !groups.isEmpty else {
         throw policyFailure("配置不符合静态出口服务的范围。")
     }
@@ -749,7 +906,7 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
         manualChoice = choices[0]
     }
 
-    let (baseRules, whitelist, whitelistDomains) = try splitWhitelist(rules)
+    let (baseRules, whitelist, whitelistDomains, gateways) = try splitWhitelist(rules)
     let types: Set<String> = ["ss", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "anytls", "socks5", "http"]
     let strings: Set<String> = ["name", "type", "server", "password", "username", "uuid", "cipher", "sni", "servername", "client-fingerprint", "fingerprint", "network", "flow", "encryption", "packet-encoding", "dialer-proxy", "obfs", "obfs-password", "auth", "auth-str", "ports", "mport", "congestion-controller", "udp-relay-mode"]
     let bools: Set<String> = ["udp", "tls", "skip-cert-verify", "disable-sni", "reduce-rtt"]
@@ -860,7 +1017,7 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
     var dns: [String: Any] = [
         "enable": true, "listen": "127.0.0.1:17895", "ipv6": false,
         "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
-        "fake-ip-filter": ["*.lan", "*.local", "localhost"], "respect-rules": true,
+        "fake-ip-filter": ["*.lan", "*.local", "localhost"] + gateways, "respect-rules": true,
         "default-nameserver": ["223.5.5.5"], "nameserver": ["https://1.1.1.1/dns-query"],
         "proxy-server-nameserver": ["https://223.5.5.5/dns-query#DIRECT"],
         "nameserver-policy": ["geosite:cn": ["https://223.5.5.5/dns-query#DIRECT"]]
@@ -869,6 +1026,7 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
     var policy: [String: Any] = globalStatic ? [:] : ["geosite:cn": ["https://223.5.5.5/dns-query#DIRECT"]]
     // 白名单域名用国内 DNS 直连解析，与直连出口一致。
     for domain in whitelistDomains { policy["+." + domain] = ["https://223.5.5.5/dns-query#DIRECT"] }
+    for host in gateways { policy[host] = ["https://223.5.5.5/dns-query#DIRECT"] }
     dns["nameserver-policy"] = policy.isEmpty ? nil : policy
     // 仅采信经强校验重建的 route-exclude-address，其余 TUN 字段继续由特权服务硬编码锁死。
     let rawRouteExclude = (input["tun"] as? [String: Any])?["route-exclude-address"]
@@ -892,7 +1050,7 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
         }()
     ]
 
-    return (finalConfig, autoPlan)
+    return (finalConfig, autoPlan, gateways)
 }
 
 /// 高权限服务仅接受结构化节点数据；全部路由、DNS、监听和文件位置在此重建。

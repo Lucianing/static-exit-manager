@@ -43,6 +43,7 @@ Many services judge account risk by IP address, and switching IPs too often can 
 - **Time zone follows the exit**: while connected, the system time zone matches the exit IP's location, and is restored when you disconnect.
 - **Chrome in English**: switches Chrome's interface language and the language it requests from websites to English. You can revert it at any time.
 - **Direct-connection allowlist**: listed domains (with * and ? wildcards), IPs and apps (including all their helper processes) always use your local network directly. Changes take effect immediately.
+- **Enterprise VPN gateways** use real IPv4 addresses resolved on the physical interface. Traffic to those IPs bypasses the TUN for every app.
 
 **Hassle-free**
 - Takes over system traffic and DNS only while connected, and fully restores them afterwards. Permanent system proxy and DNS settings are never changed.
@@ -65,10 +66,22 @@ Nothing else to install: no Python, Clash or other software is needed.
 
 ## Usage
 
-1. Turn off TUN mode and the system proxy in any other VPN first.
+1. Turn off other VPNs that take over the default route and disable the system proxy. For split-tunnel enterprise VPNs, see below.
 2. Add a subscription, or import your Clash Verge configuration.
 3. Add a static IP, choose a relay node and click Connect.
 4. Disconnect releases everything the app took over. Closing the window does not disconnect, and the app does not connect automatically after a restart.
+
+### Enterprise VPN gateways
+
+Update the bundled network service when you can disconnect. In “出口设置 → 绕过 TUN · 企业 VPN”, enter one gateway hostname, IPv4 address or subnet per line. For `https://vpn.example.com:4433`, enter `vpn.example.com`. You can add up to eight gateway names with 32 distinct IPv4 addresses in total. Save and sign in to the VPN again.
+
+Only exact gateway names receive real addresses. Subdomains and internal DNS keep their existing settings. Use dedicated gateways because other services sharing those IPs also bypass the static exit.
+
+The service checks the DNS answers visible to applications and the routes to the gateway IPs. It uses the built-in private routes for RFC 1918 addresses; if your intranet resolves gateways inside `100.64.0.0/10`, add the corresponding IP or subnet in the configuration file explicitly. VPN sign-in and resource access still depend on the VPN client.
+
+The service rechecks gateways on DNS expiry, a network change or wake once the physical network and TUN are ready, even if the relay is unavailable. Switching nodes or subscriptions preserves the current addresses. Choose “更新网关地址” at any time while connected or reconnect to use new addresses. DNS then returns only the new addresses. To protect existing tunnels, up to the 32 most recent previous public IPs keep bypassing the TUN until you remove their hostname or disconnect.
+
+Applying changes while connected can interrupt downloads or SSH sessions. If verification fails, the running service restores the previous configuration and gateway addresses from memory. Disconnecting or restarting the service clears that snapshot.
 
 ## Privacy
 

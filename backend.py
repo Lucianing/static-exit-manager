@@ -54,6 +54,8 @@ AUTO_GROUP_LIMIT = 90
 AUTO_RELAY_CAPABILITY = 'auto_relay_select_v1'
 NETWORK_RECOVERY_CAPABILITY = 'network_recovery_v1'
 TUN_ROUTE_EXCLUDE_CAPABILITY = 'tun_route_exclude_v1'
+VPN_GATEWAY_CAPABILITY = 'vpn_gateway_v2'
+VPN_GATEWAY_LIMIT = 8
 ROUTE_EXCLUDE_FILE = 'route-exclude.conf'
 ROUTE_EXCLUDE_MAX_BYTES = 64 * 1024
 ROUTE_EXCLUDE_MAX_LINES = 500
@@ -69,6 +71,7 @@ BUILTIN_ROUTE_EXCLUDE_ADDRESSES = (
     '192.168.0.0/16',
 )
 BUILTIN_ROUTE_EXCLUDE_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in BUILTIN_ROUTE_EXCLUDE_ADDRESSES)
+CGNAT_GATEWAY_NETWORK = ipaddress.IPv4Network('100.64.0.0/10')
 RESERVED_ROUTE_EXCLUDE_NETWORKS = tuple(
     ipaddress.IPv4Network(cidr) for cidr in (
         '0.0.0.0/8',
@@ -85,8 +88,12 @@ ROUTE_EXCLUDE_TOKEN_PATTERN = re.compile(
 )
 ROUTE_EXCLUDE_TEMPLATE = (
     '# 静态出口管理器 — 自定义绕过 TUN 网段（企业 VPN 共存）\n'
-    '# 每行一个 IPv4 地址或 CIDR，支持 # 注释，最多 32 条自定义公网网段。\n'
+    '# 每行一个 VPN 网关域名、IPv4 地址或 CIDR，支持 # 注释。最多 8 个网关域名和 32 条自定义网段。\n'
     '# 内置私网（10.0.0.0/8、100.64.0.0/10、169.254.0.0/16、172.16.0.0/12、192.168.0.0/16）已默认绕过，无需重复填写。\n'
+    '# 若公司内网 VPN 网关解析到 100.64.0.0/10，把对应 IP 或子网显式写在此处即可放行。\n'
+    '# 示例：\n'
+    '# vpn.example.com # 只填完整网关域名，不带协议、端口或路径\n'
+    '# 58.60.63.50/32 # 公司 EasyConnect VPN 网关\n'
 )
 AUTO_VERSION_KEYS = ('auto_generation', 'network_generation', 'selection_version')
 AUTO_PROBE_TIMEOUT_SECONDS = 110.0
@@ -667,7 +674,12 @@ def node_delay_service_timeout(names):
     return 5 + max(1, rounds) * 6
 
 
-def service(op, config=None, path=None, names=None, timezone=None, verified=None):
+class GatewayRejected(RuntimeError):
+    """网关预检被拒绝，或服务已在内部恢复原连接，无需再次应用配置。"""
+
+
+def service(op, config=None, path=None, names=None, timezone=None, verified=None, generation=None,
+            gateway_private_cidrs=None):
     """经应用的 XPC 客户端执行指定操作，返回服务响应字典。
 
     :param op: 服务操作名。
@@ -676,8 +688,17 @@ def service(op, config=None, path=None, names=None, timezone=None, verified=None
     :param names: 手动测速节点名列表。
     :param timezone: 需要设置的时区名。
     :param verified: 时区跟随使用的出口验证结果。
+    :param generation: 恢复服务端网关快照时指定的原配置代次。
+    :param gateway_private_cidrs: 用户显式放行用于网关解析的 100.64.0.0/10 网段列表。
+    :return: 通过服务响应校验的结果字典。
     """
     request = {'op': op}
+    if generation is not None:
+        request['generation'] = generation
+
+    if gateway_private_cidrs:
+        request['gateway_private_cidrs'] = list(gateway_private_cidrs)
+
     if timezone is not None:
         request['timezone'] = timezone
         if verified is not None:
@@ -691,8 +712,17 @@ def service(op, config=None, path=None, names=None, timezone=None, verified=None
     if names is not None:
         request['names'] = names
 
-    timeout = 60 if op in ('start', 'apply', 'stop') else (node_delay_service_timeout(names) if op == 'node_delays' else (35 if op in ('set_timezone', 'restore_timezone') else 8))
+    if op in ('start', 'apply', 'refresh_gateways', 'restore_runtime', 'stop'):
+        timeout = 60
+    elif op == 'node_delays':
+        timeout = node_delay_service_timeout(names)
+    else:
+        timeout = 35 if op in ('set_timezone', 'restore_timezone') else 8
+
     result = json.loads(run([executable(), '--service'], json.dumps(request, ensure_ascii=False), timeout=timeout))
+    if result.get('gateway_rejected'):
+        raise GatewayRejected(result['error'])
+
     if not result.get('ok'):
         raise RuntimeError(result.get('error') or '独立代理服务不可用，请先在应用中安装并授权服务。')
     return result
@@ -859,6 +889,7 @@ class RouteExcludeChange(NamedTuple):
 
     before: Optional[bytes]
     after: Optional[bytes]
+    refresh_gateways: bool = False
 
     def check_current(self):
         """核对磁盘原文与变更起点，内容已变化时抛出 ValueError，无返回值。"""
@@ -968,11 +999,20 @@ def collapse_ipv4_min_prefix8(networks):
     return [str(net) for net in expanded]
 
 
+class RouteExclusions(NamedTuple):
+    """网段文件的声明值。网关的运行时解析结果仅由网络服务维护。"""
+
+    custom: list[str]
+    effective: list[str]
+    gateways: list[str]
+    gateway_private_cidrs: list[str]
+
+
 def parse_route_exclude_text(text):
-    """逐行解析并校验绕过 TUN 网段文本，返回折叠后的自定义项与最终生效列表。
+    """逐行解析并校验绕过 TUN 的网段和网关域名。
 
     :param text: 原始配置文本（支持整行与行尾 # 注释）。
-    :return: `(custom_cidrs, effective_cidrs)` 二元组。
+    :return: RouteExclusions，包含手动网段、合并内置后的网段、网关域名与显式 100.64 网关私网段。
     """
     _, lines = normalize_route_exclude_text(text)
     return parse_route_exclude_lines(lines)
@@ -982,9 +1022,11 @@ def parse_route_exclude_lines(lines):
     """校验已分行的配置并折叠网段，保存时复用原文规范化结果。
 
     :param lines: 已完成换行与控制字符校验的字符串列表。
-    :return: 自定义 CIDR 列表与有效 CIDR 列表组成的二元组。
+    :return: RouteExclusions，域名按规范化后的全名去重排序。
     """
     custom_networks = []
+    cgnat_gateway_networks = []
+    gateways = set()
 
     for line_no, raw_line in enumerate(lines, start=1):
         entry = raw_line.partition('#')[0].strip()
@@ -992,7 +1034,18 @@ def parse_route_exclude_lines(lines):
             continue
 
         if not ROUTE_EXCLUDE_TOKEN_PATTERN.match(entry):
-            raise ValueError('第 %d 行无效（%s）：仅支持 IPv4 地址或 CIDR，不支持域名、端口或 IPv6。' % (line_no, entry[:80]))
+            # 只对指定的完整域名关闭 Fake-IP，避免把拼错的 IP 或通配符当成网关。
+            domain = entry.lower().removesuffix('.')
+            if (not entry.isascii() or not DOMAIN_PATTERN.fullmatch(domain)
+                    or domain.rsplit('.', 1)[-1].isdigit() or domain.endswith(('.local', '.lan'))):
+                raise ValueError('第 %d 行无效（%s）：请填 IPv4、CIDR 或完整 VPN 网关域名，不带协议、端口或路径。'
+                                 % (line_no, entry[:80]))
+
+            gateways.add(domain)
+            if len(gateways) > VPN_GATEWAY_LIMIT:
+                raise ValueError('第 %d 行超出 VPN 网关域名上限（%d 个）。' % (line_no, VPN_GATEWAY_LIMIT))
+
+            continue
 
         candidate = entry if '/' in entry else (entry + '/32')
         prefix = int(candidate.partition('/')[2])
@@ -1008,8 +1061,10 @@ def parse_route_exclude_lines(lines):
             if network.overlaps(reserved):
                 raise ValueError('第 %d 行无效（%s）：不能排除与 %s 重叠的保留网段。' % (line_no, entry[:80], reserved))
 
-        # 完全落入内置私网基线的条目直接吸收，不占自定义公网额度。
+        # 完全落入内置私网基线的条目不占自定义公网额度；其中 100.64.0.0/10 条目额外用于放行网关内网解析。
         if any(network.subnet_of(builtin) for builtin in BUILTIN_ROUTE_EXCLUDE_NETWORKS):
+            if network.subnet_of(CGNAT_GATEWAY_NETWORK):
+                cgnat_gateway_networks.append(network)
             continue
 
         custom_networks.append(network)
@@ -1018,8 +1073,13 @@ def parse_route_exclude_lines(lines):
     if len(custom_cidrs) > ROUTE_EXCLUDE_CUSTOM_LIMIT:
         raise ValueError('自定义绕过 TUN 网段折叠后共 %d 条，超过上限 %d 条。' % (len(custom_cidrs), ROUTE_EXCLUDE_CUSTOM_LIMIT))
 
+    gateway_private_cidrs = collapse_ipv4_min_prefix8(cgnat_gateway_networks)
+    if len(gateway_private_cidrs) > ROUTE_EXCLUDE_CUSTOM_LIMIT:
+        raise ValueError('自定义 100.64 网关私网网段折叠后共 %d 条，超过上限 %d 条。'
+                         % (len(gateway_private_cidrs), ROUTE_EXCLUDE_CUSTOM_LIMIT))
+
     effective_cidrs = collapse_ipv4_min_prefix8(list(BUILTIN_ROUTE_EXCLUDE_NETWORKS) + custom_networks)
-    return custom_cidrs, effective_cidrs
+    return RouteExclusions(custom_cidrs, effective_cidrs, sorted(gateways), gateway_private_cidrs)
 
 
 def read_route_exclude_state():
@@ -1034,6 +1094,8 @@ def read_route_exclude_state():
         'revision': None,
         'builtin': list(BUILTIN_ROUTE_EXCLUDE_ADDRESSES),
         'custom_cidrs': [],
+        'gateways': [],
+        'gateway_private_cidrs': [],
         'effective_cidrs': list(BUILTIN_ROUTE_EXCLUDE_ADDRESSES),
         'limit': ROUTE_EXCLUDE_CUSTOM_LIMIT,
         'text': '',
@@ -1068,24 +1130,26 @@ def read_route_exclude_state():
 
     base['text'] = raw_text.replace('\r\n', '\n').replace('\r', '\n')
     try:
-        custom_cidrs, effective_cidrs = parse_route_exclude_text(raw_text)
+        exclusions = parse_route_exclude_text(raw_text)
     except ValueError as error:
         base['error'] = str(error)
         return base
 
-    base['custom_cidrs'] = custom_cidrs
-    base['effective_cidrs'] = effective_cidrs
+    base['custom_cidrs'] = exclusions.custom
+    base['effective_cidrs'] = exclusions.effective
+    base['gateways'] = exclusions.gateways
+    base['gateway_private_cidrs'] = exclusions.gateway_private_cidrs
     return base
 
 
 def load_route_exclude_strict():
     """严格读取并校验绕过 TUN 配置文件，用于生成内核配置与启动连接前门控。
 
-    :return: `(custom_cidrs, effective_cidrs)` 二元组。
+    :return: RouteExclusions，未配置时只包含内置网段。
     """
     raw_bytes = read_route_exclude_bytes_bounded(route_exclude_file())
     if raw_bytes is None:
-        return [], list(BUILTIN_ROUTE_EXCLUDE_ADDRESSES)
+        return RouteExclusions([], list(BUILTIN_ROUTE_EXCLUDE_ADDRESSES), [], [])
 
     try:
         raw_text = raw_bytes.decode('utf-8')
@@ -1109,13 +1173,48 @@ def config_has_custom_route_exclude(config):
     return addresses != list(BUILTIN_ROUTE_EXCLUDE_ADDRESSES)
 
 
-def has_pending_route_exclude(active, effective_cidrs):
-    """判断磁盘有效网段是否尚未写入当前运行配置。
+def vpn_gateway_domains(config):
+    """从固定局域网规则后的精确直连规则读取网关，普通白名单使用 DOMAIN-SUFFIX。
+
+    :param config: 当前或待应用的内核配置字典。
+    :return: 去掉内置 localhost 规则后的网关域名列表。
+    """
+    rules = config.get('rules', []) if isinstance(config, dict) else []
+
+    return [rule.split(',')[1] for rule in rules[WHITELIST_INDEX:]
+            if rule.startswith('DOMAIN,') and rule.endswith(',DIRECT')]
+
+
+def ensure_vpn_gateway_supported(state):
+    """检查网络服务能否同时处理网关 DNS 和路由。
+
+    :param state: 当前服务状态字典。
+    :return: 支持时无返回值，旧服务抛出升级提示。
+    """
+    ensure_route_exclude_supported(state)
+
+    if VPN_GATEWAY_CAPABILITY not in state['capabilities']:
+        raise RuntimeError('当前网络服务不支持网关地址保护和回滚，请先更新配套网络服务。')
+
+
+def has_pending_route_exclude(active, effective_cidrs, gateways,
+                              gateway_private_cidrs=None, running_private_cidrs=None):
+    """判断磁盘网段、网关或自定义网关私网段是否尚未应用。动态 IP 不参与磁盘版本比较。
 
     :param active: 当前 `active.json` 配置字典。
     :param effective_cidrs: 磁盘文件解析后的有效网段列表。
+    :param gateways: 规范化后的网关域名列表。
+    :param gateway_private_cidrs: 磁盘文件声明的 100.64.0.0/10 网关私网网段。
+    :param running_private_cidrs: 服务当前已生效的 100.64.0.0/10 网关私网网段。
     :return: 运行配置缺少或不同于磁盘集合时返回 true。
     """
+    if vpn_gateway_domains(active) != gateways:
+        return True
+
+    if (gateway_private_cidrs is not None and isinstance(running_private_cidrs, list)
+            and gateways and gateway_private_cidrs != running_private_cidrs):
+        return True
+
     active_tun = active.get('tun') if isinstance(active, dict) else None
     active_exclude = active_tun.get('route-exclude-address') if isinstance(active_tun, dict) else None
     if isinstance(active_exclude, list):
@@ -2242,13 +2341,28 @@ def whitelist_rules(entries):
 
 
 def base_rules(rules):
-    """去掉白名单规则，得到三种固定模式之一，用于判断当前模式。"""
+    """从内核规则列表中剔除网关和白名单，返回用于识别模式的基础规则列表。
+
+    :param rules: 生成后的分流规则列表。
+    :return: 保留固定局域网前缀及模式尾部的字符串列表。
+    """
+    custom_prefixes = ('DOMAIN,', 'DOMAIN-SUFFIX,', 'IP-CIDR,', 'IP-CIDR6,', 'PROCESS-PATH-REGEX,', 'DOMAIN-WILDCARD,')
+
     return rules[:WHITELIST_INDEX] + [rule for rule in rules[WHITELIST_INDEX:]
-                                      if not rule.startswith(('DOMAIN-SUFFIX,', 'IP-CIDR,', 'IP-CIDR6,', 'PROCESS-PATH-REGEX,', 'DOMAIN-WILDCARD,')) or rule == 'IP-CIDR6,::/0,REJECT,no-resolve']
+                                      if not rule.startswith(custom_prefixes) or rule == 'IP-CIDR6,::/0,REJECT,no-resolve']
 
 
 def generate_config(config, profile, relay, preferences, auto_pool=None, route_exclude=None):
-    """生成受限内核配置，支持手动单节点或已构建好的主备自动池。"""
+    """生成受限内核配置。预热和离线保存均不解析网关。
+
+    :param config: 订阅节点字典。
+    :param profile: 静态出口字典，仅中转模式传 None。
+    :param relay: 选定节点名称或自动模式标识。
+    :param preferences: 用户设置字典。
+    :param auto_pool: 可选的自动中转池字典。
+    :param route_exclude: 保存弹窗时传入已校验的 RouteExclusions 草稿。
+    :return: 供内核校验和服务重建的配置字典。
+    """
     token = preferences.get('controller_secret')
     if not token:
         raise RuntimeError('控制接口尚未初始化。')
@@ -2273,11 +2387,17 @@ def generate_config(config, profile, relay, preferences, auto_pool=None, route_e
     global_static = bool(profile) and bool(preferences.get('global_static'))
     rules = (GLOBAL_STATIC_RULES[:] if global_static else RULES[:]) if profile else RELAY_ONLY_RULES[:]
     direct, domains = whitelist_rules(preferences.get('direct_whitelist') or [])
-    rules[WHITELIST_INDEX:WHITELIST_INDEX] = direct
-    effective_route_exclude = list(route_exclude) if route_exclude is not None else load_route_exclude_strict()[1]
+    exclusions = route_exclude or load_route_exclude_strict()
+
+    # 网关只匹配完整主机名，服务按这些规则重建 DNS 例外，不扩大普通直连白名单的范围。
+    gateways = exclusions.gateways
+    rules[WHITELIST_INDEX:WHITELIST_INDEX] = ['DOMAIN,' + host + ',DIRECT' for host in gateways] + direct
+
     # 白名单域名用国内 DNS 直连解析，解析结果与本机网络匹配。
     policy = {} if global_static else {'geosite:cn': [DOMESTIC_DOH]}
     policy.update({'+.' + domain: [DOMESTIC_DOH] for domain in domains})
+    policy.update({host: [DOMESTIC_DOH] for host in gateways})
+
     return {'mixed-port': MIXED_PORT, 'allow-lan': False, 'bind-address': '127.0.0.1',
             'secret': token,
             # 只有白名单含应用时才按连接查找进程，其余情况不增加开销。
@@ -2289,10 +2409,10 @@ def generate_config(config, profile, relay, preferences, auto_pool=None, route_e
             'tun': {'enable': True, 'device': 'utun78', 'stack': 'mixed', 'auto-route': True,
                     'auto-detect-interface': True, 'strict-route': True,
                     'dns-mode': 'native', 'dns-hijack': ['any:53', 'tcp://any:53'],
-                    'route-exclude-address': effective_route_exclude},
+                    'route-exclude-address': exclusions.effective},
             'dns': {'enable': True, 'listen': '127.0.0.1:17895', 'ipv6': False,
                     'enhanced-mode': 'fake-ip', 'fake-ip-range': '198.18.0.1/16',
-                    'fake-ip-filter': ['*.lan', '*.local', 'localhost'], 'respect-rules': True,
+                    'fake-ip-filter': ['*.lan', '*.local', 'localhost'] + gateways, 'respect-rules': True,
                     'default-nameserver': ['223.5.5.5'],
                     'nameserver': ['https://1.1.1.1/dns-query'],
                     'proxy-server-nameserver': [DOMESTIC_DOH],
@@ -2899,7 +3019,8 @@ def create_backup_directory():
 
     return backup
 
-def transaction(config, next_settings, expected='', commit=None, rollback_commit=None, recovering=False, route_change=None):
+def transaction(config, next_settings, expected='', commit=None, rollback_commit=None, recovering=False,
+                route_change=None, restore_generation=None, gateway_private_cidrs=None):
     """应用配置并验证出口，成功返回实测结果，失败恢复原配置。
 
     :param config: 本次内核配置。
@@ -2909,6 +3030,8 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
     :param rollback_commit: 恢复订阅目录的回调。
     :param recovering: 是否正在恢复上次未完成的配置。
     :param route_change: 可选的 RouteExcludeChange，只有保存网段和恢复其备份时传入。
+    :param restore_generation: 手动恢复时，备份对应的网络服务配置代次。
+    :param gateway_private_cidrs: 可选的用户显式放行 100.64.0.0/10 网关私网网段列表。
     :return: 包含已验证出口与线路版本的字典。
     """
     if (DATA / 'pending.json').exists() and not recovering:
@@ -2919,11 +3042,22 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
     before = known_service_status()
     if auto_mode:
         ensure_auto_relay_supported(before)
-    if config_has_custom_route_exclude(config):
-        ensure_route_exclude_supported(before)
+
     previous = read_json(DATA / 'active.json', None)
     if before.get('running') and previous is None:
         raise RuntimeError('服务运行状态与本地记录不一致，请先停止独立服务再启动。')
+
+    # 新增和删除最后一个网关都要能撤回。备份只记录服务代次，不允许用户态指定动态 hosts。
+    gateway_generation = None
+    target_gateways = vpn_gateway_domains(config)
+    if target_gateways or (before.get('running') and vpn_gateway_domains(previous)):
+        ensure_vpn_gateway_supported(before)
+        if before.get('running'):
+            gateway_generation = before.get('config_generation')
+            if not gateway_generation:
+                raise RuntimeError('无法确认网关配置代次，已保留原连接。')
+    elif config_has_custom_route_exclude(config):
+        ensure_route_exclude_supported(before)
 
     # 在内核校验和服务查询之后复核编辑基线，避免已知冲突仍触发热重载。
     if route_change is not None:
@@ -2932,6 +3066,18 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
     else:
         backup_route_bytes = read_route_exclude_bytes_bounded(route_exclude_file())
 
+    # 目标配置含网关且调用方未预解析时，直接复用本次待写草稿或已读原字节提取 100.64 网关私网段。
+    if target_gateways and gateway_private_cidrs is None:
+        source_bytes = route_change.after if route_change is not None else backup_route_bytes
+        if source_bytes is None:
+            gateway_private_cidrs = []
+        else:
+            try:
+                draft_text = source_bytes.decode('utf-8')
+            except UnicodeDecodeError:
+                raise ValueError('绕过 TUN 网段配置文件不是有效的 UTF-8 文本，请先修正后再连接。') from None
+            gateway_private_cidrs = parse_route_exclude_text(draft_text).gateway_private_cidrs
+
     backup = create_backup_directory()
     put_json(backup / 'settings.json', settings())
     put_json(backup / 'subscriptions.json', subscriptions())
@@ -2939,6 +3085,7 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
         write_bytes_atomic(backup / ROUTE_EXCLUDE_FILE, backup_route_bytes)
 
     put_json(backup / 'info.json', {'running': bool(before.get('running')), 'created_at': now(),
+                                    'gateway_generation': gateway_generation,
                                     'has_route_exclude_file': backup_route_bytes is not None})
     if previous is not None:
         put_json(backup / 'active.json', previous)
@@ -2948,12 +3095,22 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
     if route_change is not None and route_change.before != route_change.after:
         route_revision = route_exclude_revision(route_change.after)
 
+    original_pending = read_json(DATA / 'pending.json', None) if recovering else None
     put_json(DATA / 'pending.json', {'backup': str(backup), 'stage': 'applying', 'created_at': now(),
                                      'route_exclude_revision': route_revision})
 
     route_written = False
+    service_extra = {'gateway_private_cidrs': gateway_private_cidrs} if gateway_private_cidrs else {}
     try:
-        applied = service('apply' if before.get('running') else 'start', config)
+        # 同一服务仍持有目标快照时精确恢复。跨服务重启的历史备份按新连接处理。
+        if gateway_generation and restore_generation and restore_generation in (
+                gateway_generation, before.get('rollback_generation')):
+            applied = service('restore_runtime', generation=restore_generation)
+        elif before.get('running') and route_change and route_change.refresh_gateways:
+            applied = service('refresh_gateways', config, **service_extra)
+        else:
+            applied = service('apply' if before.get('running') else 'start', config, **service_extra)
+
         verified = {}
 
         if auto_mode:
@@ -3023,13 +3180,28 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
             'deferred_checks_pending': True,
             'message': '配置已应用，' + ('静态出口' if config['rules'][-1] == 'MATCH,' + EXIT_NAME else '中转出口') + ('（国内也走静态 IP）' if base_rules(config['rules']) == GLOBAL_STATIC_RULES else '') + '、系统 TUN 与 DNS 接管已验证。' + system_check.get('warning', ''),
         }
+    except GatewayRejected:
+        # 服务确认当前仍为原连接，本地事务尚未提交。保留先前的恢复入口。
+        if original_pending is not None:
+            put_json(DATA / 'pending.json', original_pending)
+        else:
+            (DATA / 'pending.json').unlink(missing_ok=True)
+
+        # 这份临时备份未成为恢复入口，连续解析失败也不应累积副本。
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
     except Exception as error:
         rollback_note = ''
         try:
             if rollback_commit is not None:
                 rollback_commit()
             if before.get('running'):
-                rb_applied = service('apply', previous)
+                # DNS 此刻可能不可用或已轮换。网关事务只能恢复原代次，不能拿域名重新生成一份配置。
+                if gateway_generation:
+                    rb_applied = service('restore_runtime', generation=gateway_generation)
+                else:
+                    rb_applied = service('apply', previous)
+
                 if is_auto_config(previous):
                     # 内部回滚恢复运行中的旧自动配置时只确认内核/TUN 结构就位，不等待选出健康节点再清理 pending。
                     await_core_auto(previous, applied_state=rb_applied, wait_for_selection=False)
@@ -3052,7 +3224,10 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
                 put_json(DATA / 'active.json', previous)
             else:
                 (DATA / 'active.json').unlink(missing_ok=True)
-            (DATA / 'pending.json').unlink(missing_ok=True)
+            if original_pending is not None:
+                put_json(DATA / 'pending.json', original_pending)
+            else:
+                (DATA / 'pending.json').unlink(missing_ok=True)
         except Exception:
             raise RuntimeError('应用失败且自动恢复未完成，请先停止独立服务。恢复记录保存在本机。') from None
         # 只转交本程序产生的错误；不可回显未知异常中的凭据或完整配置。
@@ -3093,7 +3268,7 @@ def select_and_apply(uid=None, profile_id=None, relay=None, start=False, global_
     :param global_static: 可选的国内流量出口开关。
     :param whitelist: 可选的直连白名单。
     :param route_change: 可选的 RouteExcludeChange，保留编辑器打开时的文件基线。
-    :param route_exclude_effective: 可选的已校验生效绕过网段列表。
+    :param route_exclude_effective: 可选的 RouteExclusions 草稿，包含手动网段和网关域名。
     :return: 当前选择或连接事务完成后的状态字典。
     """
     require_settled()
@@ -3142,7 +3317,11 @@ def select_and_apply(uid=None, profile_id=None, relay=None, start=False, global_
     if auto_pool is not None:
         preferences['active_auto_subscriptions'] = auto_pool['subscription_names']
 
-    result = transaction(config, preferences, profile.get('expected', '') if profile else '', route_change=route_change)
+    result = transaction(
+        config, preferences, profile.get('expected', '') if profile else '',
+        route_change=route_change,
+        gateway_private_cidrs=route_exclude_effective.gateway_private_cidrs if route_exclude_effective is not None else None,
+    )
     if auto_pool and auto_pool['warnings']:
         result['message'] += ' ' + ' '.join(auto_pool['warnings'][:2])
     if preferences.get('sync_timezone') and result.get('ip'):
@@ -3167,24 +3346,25 @@ def get_route_exclude(ensure_file=False, running=False):
     result['created'] = created and result['revision'] == route_exclude_revision(ROUTE_EXCLUDE_TEMPLATE.encode('utf-8'))
     if running and not result['error']:
         active = read_json(DATA / 'active.json', None)
-        result['pending'] = has_pending_route_exclude(active, result['effective_cidrs'])
+        result['pending'] = has_pending_route_exclude(active, result['effective_cidrs'], result['gateways'])
     else:
         result['pending'] = False
 
     return result
 
 
-def set_route_exclude(text, profile_id=None, relay=None, *, revision):
-    """校验并保存绕过 TUN 网段配置文件；已连接时按运行态 active.json 决定是否热重载。
+def set_route_exclude(text, profile_id=None, relay=None, *, revision, refresh_gateways=False):
+    """校验并保存网段和网关。支持网络服务提示变更或用户主动触发重新解析网关地址。
 
     :param text: 用户提交的配置文件原文（保留 # 注释）。
     :param profile_id: 当前静态出口编号。
     :param relay: 当前中转选择。
     :param revision: 打开弹窗时读取的文件版本字符串。
+    :param refresh_gateways: 用户是否显式请求强制重新解析当前网关域名。
     :return: 最新状态字典，固定包含 `reloaded` 布尔标记。
     """
     normalized_text, lines = normalize_route_exclude_text(text)
-    custom_cidrs, effective_cidrs = parse_route_exclude_lines(lines)
+    exclusions = parse_route_exclude_lines(lines)
     require_settled()
 
     # 过期的弹窗不能将外部保存、创建或删除的文件当成本次编辑的起点。
@@ -3192,42 +3372,58 @@ def set_route_exclude(text, profile_id=None, relay=None, *, revision):
     if revision != route_exclude_revision(disk_bytes):
         raise ValueError(ROUTE_EXCLUDE_CONFLICT)
 
-    change = RouteExcludeChange(disk_bytes, normalized_text.encode('utf-8'))
     live_state = service_status()
     supports_exclude = service_supports_route_exclude(live_state)
     can_reload = (live_state.get('state_known') is not False and live_state.get('running')
                   and not live_state.get('service_error'))
-    if can_reload and not supports_exclude and custom_cidrs:
+    if can_reload and exclusions.gateways:
+        ensure_vpn_gateway_supported(live_state)
+    elif can_reload and not supports_exclude and exclusions.custom:
         ensure_route_exclude_supported(live_state)
 
+    if refresh_gateways and not exclusions.gateways:
+        raise ValueError('当前配置中未填写 VPN 网关域名，无需更新网关地址。')
+
+    if refresh_gateways and not can_reload:
+        raise RuntimeError(str(live_state.get('service_error') or '当前未处于可用连接状态，无法更新网关地址。'))
+
+    # 编辑器读入时已把 CRLF 和 CR 转成 LF。只对比编辑内容时统一换行，冲突检测和回滚仍用原始字节。
+    draft = normalized_text.encode('utf-8')
+    unchanged = disk_bytes is not None and disk_bytes.replace(b'\r\n', b'\n').replace(b'\r', b'\n') == draft
+    refresh = bool(exclusions.gateways and (refresh_gateways or (unchanged and live_state.get('vpn_gateway_pending'))))
+    change = RouteExcludeChange(disk_bytes, disk_bytes if unchanged else draft, refresh)
+
+    counts = '%d 条网段，%d 个网关' % (len(exclusions.custom), len(exclusions.gateways))
     if can_reload and supports_exclude:
-        # 盘上原文相同也可能尚未生效。只有运行集合变化时才重载并在事务内提交文件。
+        # 域名没变也可能换了 IP 或调整了 100.64 网关私网段。普通注释编辑仍只写文件。
         active = read_json(DATA / 'active.json', None)
-        running_exclude = (active.get('tun') or {}).get('route-exclude-address') if isinstance(active, dict) else None
-        if running_exclude != effective_cidrs:
+        if refresh or has_pending_route_exclude(
+            active, exclusions.effective, exclusions.gateways,
+            gateway_private_cidrs=exclusions.gateway_private_cidrs,
+            running_private_cidrs=live_state.get('vpn_gateway_private_cidrs'),
+        ):
             result = select_and_apply(profile_id=profile_id, relay=relay, route_change=change,
-                                      route_exclude_effective=effective_cidrs)
+                                      route_exclude_effective=exclusions)
             result['reloaded'] = True
-            result['message'] = '绕过 TUN 网段已更新（%d 条自定义）。' % len(custom_cidrs) + result.get('message', '')
+            result['message'] = '绕过 TUN 配置已更新（%s）。' % counts + result.get('message', '')
             return result
 
     # 离线、服务异常和仅更新注释都走同一条带版本检查的写入路径。
     changed = change.apply()
-    if can_reload and not supports_exclude:
-        message = '已保存配置（需重装配套网络服务以启用内置私网绕过）。'
+    needs_upgrade = (exclusions.gateways and VPN_GATEWAY_CAPABILITY not in (live_state.get('capabilities') or [])
+                     or not supports_exclude and (exclusions.custom or can_reload))
+    if live_state.get('service_status') == 'enabled' and needs_upgrade:
+        message = '已保存配置，请更新配套网络服务后重新连接。'
     elif not changed:
-        message = '绕过 TUN 网段未变化。'
+        message = '绕过 TUN 配置未变化。'
     elif live_state.get('state_known') is False:
-        message = '已保存绕过 TUN 网段；当前无法确认网络服务状态，重新连接后生效。'
+        message = '已保存绕过 TUN 配置，当前无法确认网络服务状态，重新连接后生效。'
     elif not live_state.get('running'):
-        note = '；连接后生效。'
-        if live_state.get('service_status') == 'enabled' and custom_cidrs and not supports_exclude:
-            note = '；需重装配套网络服务后连接生效。'
-        message = '已保存绕过 TUN 网段（%d 条自定义）' % len(custom_cidrs) + note
+        message = '已保存绕过 TUN 配置（%s），连接后生效。' % counts
     elif live_state.get('service_error'):
-        message = '已保存绕过 TUN 网段；当前网络服务存在异常，恢复后重新连接生效。'
+        message = '已保存绕过 TUN 配置，当前网络服务存在异常，恢复后重新连接生效。'
     else:
-        message = '已更新绕过 TUN 网段注释配置，当前路由无变化。'
+        message = '已保存绕过 TUN 配置，当前路由无变化。'
 
     return {**status(live_state), 'reloaded': False, 'message': message}
 
@@ -3909,7 +4105,11 @@ def status(state=None):
     route_exclude_pending = False
     # 外部编辑只改变磁盘文件，需把它与当前 active.json 的有效集合分开展示。
     if running and not route_exclude['error']:
-        route_exclude_pending = has_pending_route_exclude(active, route_exclude['effective_cidrs'])
+        route_exclude_pending = has_pending_route_exclude(
+            active, route_exclude['effective_cidrs'], route_exclude['gateways'],
+            gateway_private_cidrs=route_exclude['gateway_private_cidrs'],
+            running_private_cidrs=state.get('vpn_gateway_private_cidrs'),
+        )
 
     return {'subscription': selected['name'] if selected else '未选择订阅',
             'subscription_uid': selected['uid'] if selected else '',
@@ -3931,6 +4131,13 @@ def status(state=None):
             'migrated': bool(preferences.get('migrated_at')), 'global_static': bool(preferences.get('global_static')), 'direct_whitelist': preferences.get('direct_whitelist') or [],
             'route_exclude_builtin': route_exclude['builtin'],
             'route_exclude_custom': route_exclude['custom_cidrs'],
+            'route_exclude_gateways': route_exclude['gateways'],
+            'vpn_gateway_addresses': state.get('vpn_gateway_addresses', {}) if running else {},
+            'vpn_gateway_retained': state.get('vpn_gateway_retained', {}) if running else {},
+            'vpn_gateway_private_cidrs': state.get('vpn_gateway_private_cidrs', []) if running else [],
+            'vpn_gateway_verified': bool(running and state.get('vpn_gateway_verified')),
+            'vpn_gateway_pending': bool(running and state.get('vpn_gateway_pending')),
+            'vpn_gateway_warning': state.get('vpn_gateway_warning', '') if running else '',
             'route_exclude_limit': route_exclude['limit'],
             'route_exclude_path': route_exclude['path'],
             'route_exclude_error': route_exclude['error'],
@@ -4447,6 +4654,7 @@ def restore():
     expected = '' if relay_only_auto else preferences.get('last_verified_ip', '')
 
     result = transaction(config, preferences, expected, route_change=route_change,
+                         restore_generation=info.get('gateway_generation'),
                          commit=lambda: put_json(DATA / 'subscriptions.json', backup_subscriptions),
                          rollback_commit=lambda: put_json(DATA / 'subscriptions.json', current_subscriptions), recovering=True)
     result['message'] = '已恢复上次配置并验证出口。'
@@ -4595,7 +4803,8 @@ def dispatch(request):
 
     if op == 'set_route_exclude':
         return set_route_exclude(request.get('text'), request.get('id'), request.get('relay'),
-                                 revision=request.get('revision'))
+                                 revision=request.get('revision'),
+                                 refresh_gateways=bool(request.get('refresh_gateways')))
 
     if op == 'select_subscription': return choose_subscription(request['uid'])
     if op == 'stop':
