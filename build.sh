@@ -3,8 +3,8 @@
 # 用法：./build.sh [目标目录]，默认安装到 /Applications。
 set -eu
 cd "$(dirname "$0")"
-VERSION=0.3.24
-BUILD=29
+VERSION=0.3.25
+BUILD=30
 DEST="${1:-/Applications}"
 POLICY="/Library/Application Support/StaticExitManagerService/policy.json"
 
