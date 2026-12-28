@@ -77,7 +77,52 @@ func whitelistDomain(_ rule: String) -> String? {
     return ""
 }
 
-/// 用户改变分流规则或手动网段时清理旧连接，单独轮换网关地址不全局清理连接。
+private let relayOnlyTargetLimit = 128
+private let relayOnlyDomainGuard = "DOMAIN-WILDCARD,?*,静态IP出口"
+
+/// 分离静态出口兜底前的仅中转名单，限定域名、隔离规则和 IPv4 的顺序。
+/// - Parameter rules: 内核配置的完整规则数组。
+/// - Returns: 去掉仅中转段后的规则与经校验的仅中转段。
+func splitRelayOnlyTargets(_ rules: [String]) throws -> (remaining: [String], targets: [String]) {
+    guard rules.last == staticExitRules.last, let reject = rules.lastIndex(of: "NETWORK,UDP,REJECT"),
+          reject + 2 < rules.count else {
+        return (rules, [])
+    }
+
+    // 域名隔离项不计入用户名额，只在有地址规则时允许出现一次。
+    let range = (reject + 1)..<(rules.count - 1)
+    let targets = rules[range]
+    let separator = targets.firstIndex(of: relayOnlyDomainGuard)
+    guard targets.count <= relayOnlyTargetLimit + (separator == nil ? 0 : 1),
+          Set(targets).count == targets.count, targets.last != relayOnlyDomainGuard else {
+        throw policyFailure("仅走中转名单重复、超限或缺少地址规则。")
+    }
+
+    for index in range where index != separator {
+        let rule = rules[index]
+        let fields = rule.split(separator: ",", maxSplits: 3, omittingEmptySubsequences: false)
+        if let separator, index > separator {
+            guard fields.count == 4, fields[0] == "IP-CIDR", fields[2] == relayGroupName,
+                  fields[3] == "no-resolve", parseStrictIPv4CIDR(String(fields[1]), minPrefix: 1) != nil else {
+                throw policyFailure("仅走中转的 IPv4 规则无效。")
+            }
+            continue
+        }
+
+        // 复用直连域名的语法检查，但不能把仅中转域名加入国内 DNS 策略。
+        guard fields.count == 3, fields[0] == "DOMAIN-SUFFIX", fields[2] == relayGroupName,
+              let host = whitelistDomain("DOMAIN-SUFFIX," + fields[1] + ",DIRECT"),
+              !host.allSatisfy({ $0.isNumber || $0 == "." }) else {
+            throw policyFailure("仅走中转的域名规则无效。")
+        }
+    }
+
+    var remaining = rules
+    remaining.removeSubrange(range)
+    return (remaining, Array(targets))
+}
+
+/// 仅中转名单只影响新连接，原有直连和手动网段变更仍清理旧连接。
 /// - Parameters:
 ///   - previous: 上一次运行的受限内核配置，首次启动为 nil
 ///   - next: 即将应用的受限内核配置
@@ -90,7 +135,12 @@ func shouldCloseConnections(previous: [String: Any]?, next: [String: Any]) -> Bo
     }
 
     if beforeRules != afterRules {
-        return true
+        // 比较时只忽略通过校验的名单段，仍需检查同次应用中的路由变化。
+        guard let before = try? splitRelayOnlyTargets(beforeRules),
+              let after = try? splitRelayOnlyTargets(afterRules),
+              before.remaining == after.remaining else {
+            return true
+        }
     }
 
     let beforeExclude = (previous["tun"] as? [String: Any])?["route-exclude-address"] as? [String] ?? []
@@ -888,7 +938,8 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
     guard Set(input.keys).isSubset(of: allowed), let token = input["secret"] as? String,
           (32...128).contains(token.utf8.count), token.unicodeScalars.allSatisfy(safeToken.contains),
           let proxies = input["proxies"] as? [[String: Any]], (1...3000).contains(proxies.count),
-          let rules = input["rules"] as? [String], rules.count <= staticExitRules.count + whitelistLimit + vpnGatewayLimit,
+          let rules = input["rules"] as? [String],
+          rules.count <= staticExitRules.count + whitelistLimit + vpnGatewayLimit + relayOnlyTargetLimit + 1,
           let groups = input["proxy-groups"] as? [[String: Any]], !groups.isEmpty else {
         throw policyFailure("配置不符合静态出口服务的范围。")
     }
@@ -906,7 +957,9 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
         manualChoice = choices[0]
     }
 
-    let (baseRules, whitelist, whitelistDomains, gateways) = try splitWhitelist(rules)
+    // 先移除仅中转段，再按原来的三种模式检查网关、直连名单和基础规则。
+    let (remaining, targets) = try splitRelayOnlyTargets(rules)
+    let (baseRules, whitelist, whitelistDomains, gateways) = try splitWhitelist(remaining)
     let types: Set<String> = ["ss", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "anytls", "socks5", "http"]
     let strings: Set<String> = ["name", "type", "server", "password", "username", "uuid", "cipher", "sni", "servername", "client-fingerprint", "fingerprint", "network", "flow", "encryption", "packet-encoding", "dialer-proxy", "obfs", "obfs-password", "auth", "auth-str", "ports", "mport", "congestion-controller", "udp-relay-mode"]
     let bools: Set<String> = ["udp", "tls", "skip-cert-verify", "disable-sni", "reduce-rtt"]
@@ -1046,6 +1099,7 @@ func restrictedConfigurationWithPlan(_ input: [String: Any]) throws -> (config: 
         "rules": {
             var output = relayOnly ? relayOnlyRules : (globalStatic ? globalStaticRules : staticExitRules)
             output.insert(contentsOf: whitelist, at: whitelistIndex)
+            output.insert(contentsOf: targets, at: output.count - 1)
             return output
         }()
     ]

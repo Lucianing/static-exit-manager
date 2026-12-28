@@ -433,6 +433,8 @@ struct VerifiedExitKey: Equatable {
     @Published var syncTimezone = false
     /// 直连白名单：命中的域名与 IP 不经静态 IP 和中转节点，三种模式下都生效。
     @Published var directWhitelist: [String] = []
+    /// 全部静态出口共用，仅对原本走静态 IP 的新连接生效。
+    @Published var relayOnlyTargets: [String] = []
     /// 内置默认绕过 TUN 的私网基线，始终生效。
     @Published var routeExcludeBuiltin: [String] = [
         "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"
@@ -451,7 +453,7 @@ struct VerifiedExitKey: Equatable {
     @Published var routeExcludePath = ""
     @Published var routeExcludeError = ""
     /// 仅供本次保存回调读取，未生效的草稿错误不写入磁盘配置摘要或连接状态。
-    private(set) var routeExcludeSaveError: String?
+    private(set) var ruleSaveError: String?
     @Published var routeExcludePending = false
     @Published var supportsRouteExclude = false
     @Published var browserLanguage = false
@@ -805,6 +807,28 @@ struct VerifiedExitKey: Equatable {
         call(["op": "set_whitelist", "entries": entries, "id": profileID, "relay": currentRelay], completion: completion)
     }
 
+    /// 保存全局仅中转名单，由后端按实际运行模式决定是否重载。
+    /// - Parameters:
+    ///   - text: 编辑器中的多行原文。
+    ///   - completion: 保存或应用成功时回传 true。
+    func setRelayOnlyTargets(_ text: String, completion: @escaping (Bool) -> Void) {
+        ruleSaveError = nil
+        guard stateKnown, !recoveryNeeded, !busy else {
+            ruleSaveError = "请先确认网络服务状态并完成当前操作。"
+            completion(false)
+            return
+        }
+
+        // 提交前限制 IPC 输入大小，原文交给后端统一拆行并定位错误。
+        guard text.utf8.count <= 64 * 1024 else {
+            ruleSaveError = "仅走中转名单不能超过 64 KiB。"
+            completion(false)
+            return
+        }
+
+        call(["op": "set_relay_only_targets", "text": text], completion: completion)
+    }
+
     /// 读取绕过 TUN 配置文件最新原文与校验状态，不占用前台操作锁。
     /// - Parameters:
     ///   - ensureFile: 为真且文件尚不存在时创建带默认注释模板的配置文件。
@@ -842,9 +866,9 @@ struct VerifiedExitKey: Equatable {
     ///   - refreshGateways: 是否显式强制从物理网卡重新解析当前网关域名。
     ///   - completion: 返回本次保存是否成功。
     func setRouteExclude(_ text: String, revision: String, refreshGateways: Bool = false, completion: @escaping (Bool) -> Void) {
-        routeExcludeSaveError = nil
+        ruleSaveError = nil
         guard !recoveryNeeded, !busy else {
-            routeExcludeSaveError = "当前有未完成的操作，请稍后再保存。"
+            ruleSaveError = "当前有未完成的操作，请稍后再保存。"
             completion(false)
             return
         }
@@ -867,10 +891,14 @@ struct VerifiedExitKey: Equatable {
         call(["op": "set_sync_timezone", "enabled": enabled, "ip": exitIP])
     }
 
+    /// 显示自动选点或手动节点的测速说明。
+    /// - Parameter name: 节点名或自动选点标识。
+    /// - Returns: 节点选择器的悬停提示。
     func nodeDelayHelp(_ name: String) -> String {
         if name == Self.autoRelayValue {
-            return "自动选择（最快节点）：主机场优先，单次探测超时 5 秒，命中不高于 100 ms 立即采用；主机场全部确认失效后在备用池按顺序查找；稳定期每 60 秒对当前活动单节点保活并结合拨号告警复测，不遍历全机场；全失效后阻断代理并按退避恢复；使用静态 IP 时公网出口不变，仅中转模式换节点可能导致出口变化。"
+            return "主机场优先，单次探测超时 5 秒，延迟不高于 100 ms 时立即采用。主机场全部确认失效后按顺序查找备用节点。稳定期每 60 秒只检查当前节点，遇到拨号告警时复测。全部失效后阻断代理并按退避策略恢复。切换节点时默认静态出口不变，仅走中转的连接可能使用新的机场 IP。"
         }
+
         guard let delay = nodeDelays[name] else { return "尚未测速；应用打开期间每 10 分钟自动测速。" }
         return "测试时间 " + delay.testedTime + "；应用打开期间每 10 分钟自动测速。"
     }
@@ -1092,7 +1120,7 @@ struct VerifiedExitKey: Equatable {
         let op = request["op"] as? String ?? ""
         operationVersion += 1
         stopAutoStatusPolling()
-        // 非 NETWORK_OPS 操作在后端不会中止 silent_verify；仅在会改路由或替代核验的操作前取消，避免撞锁耗尽重试。
+        // 仅中转名单由后端在确需重载时取消在途检测，界面按回包代次更新。
         let cancelsSilentVerify = [
             "start", "switch", "stop", "restore", "select_subscription",
             "update_subscription", "set_global_static", "set_whitelist", "set_route_exclude", "verify"
@@ -1104,9 +1132,11 @@ struct VerifiedExitKey: Equatable {
         busy = true
         checking = op == "verify"
 
-        // 网段草稿可能在应用前就被拒绝，先保留已有的链路和补检错误。
-        let savingRouteExclude = op == "set_route_exclude"
-        if !savingRouteExclude {
+        // 规则草稿可能在应用前就被拒绝，先保留已有的链路和补检错误。
+        let savingTargets = op == "set_relay_only_targets"
+        let savingRules = op == "set_route_exclude" || savingTargets
+        let wasRunning = running
+        if !savingRules {
             error = false
         }
 
@@ -1116,6 +1146,7 @@ struct VerifiedExitKey: Equatable {
             "set_global_static": running ? "正在切换国内流量出口并验证…" : "正在保存设置…",
             "set_sync_timezone": running ? "正在设置系统时区…" : "正在保存设置…",
             "set_whitelist": running ? "正在更新直连白名单并验证…" : "正在保存直连白名单…",
+            "set_relay_only_targets": "正在保存仅走中转名单…",
             "set_route_exclude": running ? "正在更新网关与网段并验证…" : "正在保存网关与网段…",
             "set_browser_language": "正在退出 Chrome 并修改语言…",
             "verify": "正在验证出口、系统 DNS 与网页连接…", "import_current": "正在载入当前静态 IP…",
@@ -1169,9 +1200,12 @@ struct VerifiedExitKey: Equatable {
                         || originalError.contains("当前网络暂不可通")
                         || originalError.contains("整机 TUN 路由未生效"))
 
-                // 回读后仍是已验证的同一条线路时，只在编辑器提示保存错误。失联或回滚换代仍走全局错误处理。
-                if savingRouteExclude && connectionVerified && serviceError.isEmpty && !recoveryNeeded {
-                    routeExcludeSaveError = originalError
+                // 原本离线且服务可达，或回读后仍是已验证的同一条线路时，只在编辑器提示保存错误；失联或回滚换代仍走全局错误处理。
+                let keepOfflineError = !wasRunning && !running && stateKnown
+                let keepRunningError = (connectionVerified || (savingTargets && error && running && tun && hasVerifiedCurrentExit))
+                    && serviceError.isEmpty
+                if savingRules && !recoveryNeeded && (keepOfflineError || keepRunningError) {
+                    ruleSaveError = originalError
                 } else {
                     setMessage(originalError, isLinkError: isLinkVerifyError)
                     error = true
@@ -1188,19 +1222,24 @@ struct VerifiedExitKey: Equatable {
                 return
             }
 
-            // 仅当绕过 TUN 网段真正重载内核且因并发切网未带回实测 IP 时，才清空旧出口交由补验接管。
-            let routeExcludeReloadedWithoutIP = savingRouteExclude
+            // 仅当规则重载且因并发切网未带回实测 IP 时，才清空旧出口交由补验接管。
+            let rulesReloadedWithoutIP = savingRules
                 && result["reloaded"] as? Bool == true
                 && (result["ip"] as? String ?? "").isEmpty
-            if routeExcludeReloadedWithoutIP && !exitIP.isEmpty {
+            if rulesReloadedWithoutIP && !exitIP.isEmpty {
                 clearExitVerification(preserveLocationCache: true)
             }
 
-            if savingRouteExclude {
-                error = false
+            // 仅保存或换序没有重新核验出口，不能用保存成功覆盖代理端口检测失败的提示。
+            let keepExitWarning = savingTargets && running && error && result["reloaded"] as? Bool != true
+            if !keepExitWarning {
+                if savingRules {
+                    error = false
+                }
+
+                setMessage(preservedMessage ?? (result["message"] as? String ?? ""))
             }
 
-            setMessage(preservedMessage ?? (result["message"] as? String ?? ""))
             if op == "start" {
                 let elapsed = ProcessInfo.processInfo.systemUptime - beganAt
                 message += String(format: " 本次连接用时 %.1f 秒。", elapsed)
@@ -1214,7 +1253,7 @@ struct VerifiedExitKey: Equatable {
                 reconcileSilentVerification()
             }
             completion?(true)
-            reverifyIfCleared((clearsExit || routeExcludeReloadedWithoutIP) && op != "verify")
+            reverifyIfCleared((clearsExit || rulesReloadedWithoutIP) && op != "verify")
             flushPendingLinkStatusSync()
         }
     }
@@ -2031,6 +2070,9 @@ struct VerifiedExitKey: Equatable {
         if let value = result["global_static"] as? Bool { globalStatic = value }
         if let value = result["sync_timezone"] as? Bool { syncTimezone = value }
         if let value = result["direct_whitelist"] as? [String] { directWhitelist = value }
+        if let value = result["relay_only_targets"] as? [String], value != relayOnlyTargets {
+            relayOnlyTargets = value
+        }
         if let value = result["route_exclude_builtin"] as? [String], routeExcludeBuiltin != value { routeExcludeBuiltin = value }
         if let value = result["route_exclude_custom"] as? [String], routeExcludeCustom != value { routeExcludeCustom = value }
         if let value = result["route_exclude_gateways"] as? [String], routeExcludeGateways != value { routeExcludeGateways = value }
@@ -2643,6 +2685,7 @@ struct ContentView: View {
     @State private var nodeSelectorWidth: CGFloat = 420
     @State private var languageTarget: Bool?
     @State private var editingWhitelist = false
+    @State private var editingRelayOnlyTargets = false
     @State private var editingRouteExclude = false
     /// 关闭「使用静态 IP」前的选择，重新开启时优先恢复。
     @State private var lastProfileID: String?
@@ -2730,6 +2773,7 @@ struct ContentView: View {
         .sheet(item: $editing) { profile in AddView(model: model, existing: profile) }
         .sheet(isPresented: $addingSubscription) { AddSubscriptionView(model: model) }
         .sheet(isPresented: $editingWhitelist) { WhitelistView(model: model) }
+        .sheet(isPresented: $editingRelayOnlyTargets) { RelayOnlyTargetsView(model: model) }
         .sheet(isPresented: $editingRouteExclude) { RouteExcludeView(model: model) }
         .alert(model.running ? "应用这个静态出口？" : "保存这个出口选择？", isPresented: $confirming) {
             Button("取消", role: .cancel) {}
@@ -2743,7 +2787,7 @@ struct ContentView: View {
             Button("取消", role: .cancel) {}
             Button("恢复") { model.call(["op": "restore"]) }
         } message: {
-            Text("恢复上次配置和出口时，可能会覆盖或删除绕过 TUN 网段文件（route-exclude.conf）。应用会先将原文件备份到 standalone/backups 目录。")
+            Text("「仅走中转」名单将恢复到备份时的内容，旧备份没有名单时会清空。恢复可能覆盖或删除绕过 TUN 网段文件（route-exclude.conf），原文件会先备份到 standalone/backups 目录。")
         }
     }
 
@@ -2917,7 +2961,7 @@ struct ContentView: View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("连接概览").font(.system(size: 22, weight: .semibold))
-                Text(usingStatic ? (model.globalStatic ? "全部公网流量使用静态出口" : "国内直连 · 国外 TCP 使用静态出口") : "国内直连 · 国外经中转节点")
+                Text(usingStatic ? (model.globalStatic ? "公网 TCP 默认使用静态出口" : "国内直连 · 国外 TCP 默认使用静态出口") : "国内直连 · 国外经中转节点")
                     .font(.system(size: 13)).foregroundStyle(Palette.text2)
             }
             Spacer()
@@ -3681,11 +3725,11 @@ struct ContentView: View {
                 Text("出口设置").font(.system(size: 17, weight: .semibold))
                 Text("出口路由与环境一致性").font(.system(size: 13)).foregroundStyle(Palette.text3)
             }
-            // 左列决定流量走哪个出口，右列让本机环境与出口所在地一致。
+            // 前两行分别设置出口与本机环境，后面集中显示分流规则。
             Grid(horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     settingRow("使用静态 IP",
-                               detail: usingStatic ? (model.globalStatic ? "全部公网流量经静态出口" : "国外 TCP 经静态出口，国内直连") : "已关闭，仅通过中转节点出口",
+                               detail: usingStatic ? (model.globalStatic ? "公网 TCP 默认经静态出口" : "国外 TCP 默认经静态出口，国内直连") : "已关闭，仅通过中转节点出口",
                                isOn: usingStatic, enabled: !locked && !(model.profiles.isEmpty && !usingStatic)) { setUsingStatic(!usingStatic) }
                         .help("关闭后仅通过中转节点连接；已连接时立即切换并验证，失败自动恢复。")
                     settingRow("时区跟随出口",
@@ -3696,9 +3740,9 @@ struct ContentView: View {
                 Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
                 GridRow {
                     settingRow("国内也走静态 IP",
-                               detail: usingStatic ? "国内网站也经静态出口，关闭则直连更快" : "需先开启「使用静态 IP」",
+                               detail: usingStatic ? "国内网站默认经静态出口，关闭则直连" : "需先开启「使用静态 IP」",
                                isOn: model.globalStatic, enabled: !locked && (usingStatic || model.globalStatic)) { model.setGlobalStatic(!model.globalStatic) }
-                        .help("开启后除本机和局域网外全部经静态 IP 出口；静态 IP 不支持 UDP，公网 UDP（含微信通话、WebRTC）一律拦截。仅在使用静态 IP 时生效。")
+                        .help("开启后国内公网 TCP 默认经静态 IP，仍保留直连和仅走中转规则。未命中直连的公网 UDP 会被拦截。")
                     settingRow("Chrome 英文语言",
                                detail: "浏览器界面与请求语言设为英文",
                                isOn: model.browserLanguage, enabled: !model.busy) { languageTarget = !model.browserLanguage }
@@ -3715,8 +3759,20 @@ struct ContentView: View {
                         Spacer(minLength: 8)
                         Button("编辑") { editingWhitelist = true }.controlSize(.small).disabled(locked)
                     }.padding(.horizontal, 16).padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading).gridCellColumns(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .help("填入的域名（含子域名）、IP/网段与应用在所有模式下都直接使用本机网络，TCP 与 UDP 均放行，域名用国内 DNS 解析。")
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("仅走中转").font(.system(size: 13, weight: .semibold))
+                            Text("\(model.relayOnlyTargets.count) 条 · 跳过静态 IP，使用当前机场")
+                                .font(.system(size: 11)).foregroundStyle(Palette.text2).lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Button("编辑") { editingRelayOnlyTargets = true }.controlSize(.small).disabled(locked)
+                            .accessibilityLabel("编辑仅走中转名单")
+                    }.padding(.horizontal, 16).padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help("仅对原本使用静态出口的目标生效，直连规则优先。")
                 }
                 Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
                 GridRow {
@@ -3924,6 +3980,55 @@ struct WhitelistView: View {
     }
 }
 
+/// 编辑所有静态 IP 共用的目标，保存前仅在弹窗中保留草稿。
+struct RelayOnlyTargetsView: View {
+    @ObservedObject var model: Model
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var saveError = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("仅走中转").font(.title2.bold())
+            Text("所有静态 IP 共用。命中的网站看到当前机场的出口 IP，自动切换节点后 IP 可能变化。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $text)
+                .font(.system(size: 13, design: .monospaced)).frame(height: 200)
+                .scrollContentBackground(.hidden).padding(6)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+                .accessibilityLabel("仅走中转的域名、IPv4 或网段")
+            Text("每行一个目标，最多 128 条。可填 example.com（含子域名）、网址（仅取主机名）、203.0.113.5 或 203.0.113.0/24。直连规则优先。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text("保存后仅新连接切换出口。已有连接会继续使用原出口，如需立即切换，请重连目标应用。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !saveError.isEmpty {
+                Text(saveError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+
+            HStack {
+                if model.busy { Text(model.activity).font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存") {
+                    saveError = ""
+                    model.setRelayOnlyTargets(text) { ok in
+                        if ok {
+                            dismiss()
+                            return
+                        }
+
+                        saveError = model.ruleSaveError ?? model.message
+                    }
+                }.buttonStyle(.borderedProminent)
+            }
+        }.padding(24).frame(width: 480)
+            .disabled(model.busy)
+            .interactiveDismissDisabled(model.busy)
+            .onAppear { text = model.relayOnlyTargets.joined(separator: "\n") }
+    }
+}
+
 /// 在原配置文件中编辑手动网段和网关域名，运行时 IP 单独展示，避免写回旧地址。
 struct RouteExcludeView: View {
     @ObservedObject var model: Model
@@ -4076,7 +4181,7 @@ struct RouteExcludeView: View {
             }
 
             // 只展示本次保存的错误，重新打开后不再沿用旧草稿的冲突提示。
-            saveError = model.routeExcludeSaveError ?? model.message
+            saveError = model.ruleSaveError ?? model.message
         }
     }
 

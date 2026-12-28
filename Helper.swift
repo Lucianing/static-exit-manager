@@ -3,6 +3,12 @@ import Darwin
 import notify
 import SystemConfiguration
 
+// 完整状态和自动选点摘要使用同一组能力，避免两种回包给出不同的升级提示。
+private let networkCapabilities = [
+    autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability,
+    vpnGatewayCapability, relayOnlyTargetsCapability
+]
+
 /// 排除虚拟/非物理接口与无效地址后的物理 IPv4 网络快照。
 struct PhysicalNetworkSnapshot: Equatable {
     let hasPhysicalIPv4: Bool
@@ -733,7 +739,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         var value: [String: Any] = [
             "running": child > 0, "tun": routed, "state_known": true, "service_status": "enabled", "mixed_port": 17896,
             "pid": Int(child), "service_pid": Int(getpid()), "timezone": timezoneOverride ?? "",
-            "capabilities": [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability, vpnGatewayCapability],
+            "capabilities": networkCapabilities,
             "service_error": serviceError,
             "rollback_generation": gatewayRollback?.generation ?? ""
         ]
@@ -755,7 +761,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         value["running"] = current.running
         value["state_known"] = true
         value["service_status"] = "enabled"
-        value["capabilities"] = [autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability, vpnGatewayCapability]
+        value["capabilities"] = networkCapabilities
         return value
     }
 

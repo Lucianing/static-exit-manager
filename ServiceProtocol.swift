@@ -7,6 +7,7 @@ let networkStateChangedNotification = "local.staticexit.network.stateChanged"
 let networkRecoveryCapability = "network_recovery_v1"
 let tunRouteExcludeCapability = "tun_route_exclude_v1"
 let vpnGatewayCapability = "vpn_gateway_v2"
+let relayOnlyTargetsCapability = "relay_only_targets_v1"
 let vpnGatewayLimit = 8
 
 @objc protocol StaticExitNetworkProtocol {

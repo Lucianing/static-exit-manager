@@ -55,6 +55,7 @@ AUTO_RELAY_CAPABILITY = 'auto_relay_select_v1'
 NETWORK_RECOVERY_CAPABILITY = 'network_recovery_v1'
 TUN_ROUTE_EXCLUDE_CAPABILITY = 'tun_route_exclude_v1'
 VPN_GATEWAY_CAPABILITY = 'vpn_gateway_v2'
+RELAY_ONLY_TARGETS_CAPABILITY = 'relay_only_targets_v1'
 VPN_GATEWAY_LIMIT = 8
 ROUTE_EXCLUDE_FILE = 'route-exclude.conf'
 ROUTE_EXCLUDE_MAX_BYTES = 64 * 1024
@@ -166,6 +167,10 @@ GLOBAL_STATIC_RULES = RULES[:11] + RULES[-3:]
 # 直连白名单插在局域网规则之后、其余规则之前：三种模式下都优先直连，TCP 与 UDP 均放行。
 WHITELIST_INDEX = 11
 WHITELIST_LIMIT = 500
+RELAY_ONLY_TARGET_LIMIT = 128
+RELAY_ONLY_TEXT_LIMIT = 64 * 1024
+RELAY_ONLY_DOMAIN_GUARD = 'DOMAIN-WILDCARD,?*,' + EXIT_NAME
+IPV4_LITERAL_PATTERN = re.compile(r'[0-9.]+')
 DOMESTIC_DOH = 'https://223.5.5.5/dns-query#DIRECT'
 # 应用按 .app 路径前缀匹配，含其全部子进程；路径不得含逗号（规则分隔符）与控制字符。
 APP_PATH_PATTERN = re.compile(r'^(?:/[^/\x00-\x1f\x7f,]+)+\.app$')
@@ -2339,9 +2344,98 @@ def whitelist_rules(entries):
         rules.append(('IP-CIDR,' if network.version == 4 else 'IP-CIDR6,') + str(network) + ',DIRECT,no-resolve')
     return list(dict.fromkeys(rules))[:WHITELIST_LIMIT], list(dict.fromkeys(domains))
 
+def relay_only_target(value: str) -> str:
+    """将单行输入规范化为域名、IPv4 或对齐网段，错误提示不回显原始网址。
+
+    :param value: 已去除首尾空白的单行原始输入。
+    :return: 规范化后的域名、单个 IPv4 或 IPv4 CIDR。
+    """
+    if len(value) > 2048:
+        raise ValueError('单条不能超过 2048 个字符')
+
+    # 拒绝行内空白，避免 urlsplit 删除制表符拼接脏域名或截断空格后的第二个目标。
+    if any(char.isspace() for char in value):
+        raise ValueError('每行只能填写一个目标，不能包含空格或制表符')
+
+    # 只从显式网址中提取主机，掩码有误的裸网段不能退化成单个 IP。
+    if value.lower().startswith(('http://', 'https://')):
+        try:
+            url = urllib.parse.urlsplit(value)
+            value = url.hostname or ''
+            if url.port == 0:
+                raise ValueError()
+        except ValueError:
+            raise ValueError('网址无效') from None
+
+    if '/' in value or IPV4_LITERAL_PATTERN.fullmatch(value):
+        try:
+            if '/' in value and not value.partition('/')[2].isdigit():
+                raise ValueError()
+            network = ipaddress.IPv4Network(value, strict=True)
+        except ValueError:
+            raise ValueError('请填写有效的 IPv4 或对齐的 IPv4 网段') from None
+        if not network.prefixlen:
+            raise ValueError('不支持 /0 网段')
+
+        # 系统路径和代理端口均需通过默认出口检测，不能把中转 IP 当作静态 IP。
+        for address in VERIFY_IPV4:
+            if address in network:
+                raise ValueError(f'不能覆盖出口检测地址 {address}')
+        return str(network.network_address) if network.prefixlen == 32 else str(network)
+
+    try:
+        domain = value.removeprefix('*.').removesuffix('.').encode('idna').decode('ascii').lower()
+    except UnicodeError:
+        raise ValueError('域名无效') from None
+    if not DOMAIN_PATTERN.fullmatch(domain) or IPV4_LITERAL_PATTERN.fullmatch(domain):
+        raise ValueError('请填写域名、IPv4 或 IPv4 网段')
+
+    for host in VERIFY_HOSTS:
+        if host == domain or host.endswith('.' + domain):
+            raise ValueError(f'不能覆盖出口检测域名 {host}')
+    return domain
+
+def normalize_relay_only_targets(text: str) -> list[str]:
+    """校验多行原文，返回按首次出现顺序去重的仅中转目标列表。"""
+    if not isinstance(text, str) or len(text.encode('utf-8')) > RELAY_ONLY_TEXT_LIMIT:
+        raise ValueError('仅走中转名单需为不超过 64 KiB 的文本。')
+
+    # 保留空行占用的行号，报错时可直接定位粘贴内容，整份通过后才交给保存流程。
+    targets = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        value = line.strip()
+        if not value:
+            continue
+
+        try:
+            targets[relay_only_target(value)] = None
+        except ValueError as error:
+            raise ValueError(f'第 {number} 行：{error}。') from None
+        if len(targets) > RELAY_ONLY_TARGET_LIMIT:
+            raise ValueError(f'第 {number} 行：仅走中转名单最多 {RELAY_ONLY_TARGET_LIMIT} 条。')
+
+    return list(targets)
+
+def relay_only_target_rules(targets: list[str]) -> list[str]:
+    """将已规范化的目标列表转成静态出口兜底规则前的仅中转规则段。"""
+    domains, networks = [], []
+    for target in targets:
+        if '/' in target or IPV4_LITERAL_PATTERN.fullmatch(target):
+            cidr = target if '/' in target else target + '/32'
+            networks.append(f'IP-CIDR,{cidr},{RELAY_NAME},no-resolve')
+            continue
+
+        domains.append(f'DOMAIN-SUFFIX,{target},{RELAY_NAME}')
+
+    # GEOIP 可能已解析过域名。先让未命中的域名走静态出口，避免共享 IP 的站点误入网段规则。
+    if networks:
+        domains.append(RELAY_ONLY_DOMAIN_GUARD)
+        domains.extend(networks)
+
+    return domains
 
 def base_rules(rules):
-    """从内核规则列表中剔除网关和白名单，返回用于识别模式的基础规则列表。
+    """从内核规则列表中剔除网关、直连及仅中转名单，返回用于识别模式的基础规则列表。
 
     :param rules: 生成后的分流规则列表。
     :return: 保留固定局域网前缀及模式尾部的字符串列表。
@@ -2393,6 +2487,10 @@ def generate_config(config, profile, relay, preferences, auto_pool=None, route_e
     gateways = exclusions.gateways
     rules[WHITELIST_INDEX:WHITELIST_INDEX] = ['DOMAIN,' + host + ',DIRECT' for host in gateways] + direct
 
+    # 保留国内直连和协议拒绝的优先级，末条 MATCH 仍标识默认出口。
+    if profile and preferences.get('relay_only_targets'):
+        rules[-1:-1] = relay_only_target_rules(preferences['relay_only_targets'])
+
     # 白名单域名用国内 DNS 直连解析，解析结果与本机网络匹配。
     policy = {} if global_static else {'geosite:cn': [DOMESTIC_DOH]}
     policy.update({'+.' + domain: [DOMESTIC_DOH] for domain in domains})
@@ -2439,6 +2537,7 @@ DIAGNOSTICS_LOCK = threading.Lock()
 VERIFY_ENDPOINTS = (('1.1.1.1', '/cdn-cgi/trace'), ('1.0.0.1', '/cdn-cgi/trace'),
                     ('api.ipify.org', ''), ('icanhazip.com', ''))
 VERIFY_HOSTS = tuple(host for host, _ in VERIFY_ENDPOINTS)
+VERIFY_IPV4 = tuple(ipaddress.IPv4Address(host) for host in VERIFY_HOSTS if IPV4_LITERAL_PATTERN.fullmatch(host))
 VERIFY_WAVE_SIZE = 2
 VERIFY_TOTAL_SECONDS = 40.0
 VERIFY_ATTEMPT_SECONDS = 12.0
@@ -3043,6 +3142,12 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
     if auto_mode:
         ensure_auto_relay_supported(before)
 
+    # 静态模式的末两条原为 UDP 拒绝和 MATCH，仅中转目标是两者之间唯一允许的扩展。
+    rules = config.get('rules', [])
+    if (len(rules) >= 2 and rules[-1] == RULES[-1] and rules[-2] != RULES[-2]
+            and RELAY_ONLY_TARGETS_CAPABILITY not in (before.get('capabilities') or [])):
+        raise RuntimeError('当前网络服务不支持「仅走中转」名单，请先更新配套网络服务。')
+
     previous = read_json(DATA / 'active.json', None)
     if before.get('running') and previous is None:
         raise RuntimeError('服务运行状态与本地记录不一致，请先停止独立服务再启动。')
@@ -3427,6 +3532,43 @@ def set_route_exclude(text, profile_id=None, relay=None, *, revision, refresh_ga
 
     return {**status(live_state), 'reloaded': False, 'message': message}
 
+def set_relay_only_targets(text: str) -> dict:
+    """保存多行仅中转目标，按实际运行模式决定仅落盘或热重载。
+
+    :param text: 编辑器提交的多行原始文本。
+    :return: 最新状态字典，包含 `reloaded` 标记与提示文案。
+    """
+    require_settled()
+    targets = normalize_relay_only_targets(text)
+    preferences = settings()
+    if set(targets) == set(preferences.get('relay_only_targets') or []):
+        return {**status(), 'reloaded': False, 'message': '仅走中转名单未变化。'}
+
+    # 已确认停止时（含内核异常退出残留的提示）仍允许离线保存；以实际运行配置区分纯中转与静态出口。
+    state = known_service_status(allow_stopped_error=True)
+    running = state.get('running')
+    active = read_json(DATA / 'active.json', None) if running else None
+    if running and active is None:
+        raise RuntimeError('服务运行状态与本地记录不一致，请先停止独立服务再启动。')
+
+    preferences['relay_only_targets'] = targets
+    if not running or is_relay_only_config(active):
+        put_json(DATA / 'settings.json', preferences)
+        return {**status(state), 'reloaded': False, 'message': '已保存仅走中转名单，下次使用静态 IP 时生效。'}
+
+    # 库中的代理可能已编辑或删除。只替换运行快照中的名单段，保留当前代理、网关和手动路由。
+    rules = active['rules']
+    start = rules.index('NETWORK,UDP,REJECT') + 1
+    rules[start:-1] = relay_only_target_rules(targets)
+
+    # 事务另读磁盘上的原快照用于回滚，按这次连接已核验的 IP 检查默认出口。
+    cancel_network_background_jobs()
+    applied = transaction(active, preferences, preferences.get('last_verified_ip', ''),
+                          gateway_private_cidrs=state.get('vpn_gateway_private_cidrs', []))
+    result = connection_reply(applied)
+    result['reloaded'] = True
+    result['message'] = '已应用到新连接。已有连接会继续使用原出口，如需立即切换，请重连目标应用。' + result['message']
+    return result
 
 def set_whitelist(entries, profile_id=None, relay=None):
     """已连接时立即按当前出口重新应用并验证，失败自动恢复原配置与原白名单；未连接时只保存。"""
@@ -4129,6 +4271,7 @@ def status(state=None):
             'capabilities': state.get('capabilities') if isinstance(state.get('capabilities'), list) else [],
             'profiles': profiles(), 'selected_profile_id': preferences['selected_profile_id'], 'selected_id': preferences['selected_profile_id'],
             'migrated': bool(preferences.get('migrated_at')), 'global_static': bool(preferences.get('global_static')), 'direct_whitelist': preferences.get('direct_whitelist') or [],
+            'relay_only_targets': preferences.get('relay_only_targets', []),
             'route_exclude_builtin': route_exclude['builtin'],
             'route_exclude_custom': route_exclude['custom_cidrs'],
             'route_exclude_gateways': route_exclude['gateways'],
@@ -4798,6 +4941,9 @@ def dispatch(request):
         return select_and_apply(profile_id=request.get('id'), relay=request.get('relay'), global_static=bool(request.get('enabled')))
     if op == 'set_whitelist': return set_whitelist(request.get('entries'), request.get('id'), request.get('relay'))
 
+    if op == 'set_relay_only_targets':
+        return set_relay_only_targets(request.get('text'))
+
     if op == 'get_route_exclude':
         return get_route_exclude(bool(request.get('ensure_file')), bool(request.get('running')))
 
@@ -4820,8 +4966,16 @@ def dispatch(request):
     if op == 'delete_subscription': return delete_subscription(request['uid'])
     raise ValueError('未知操作。')
 
+def cancel_network_background_jobs() -> None:
+    """按现有重载顺序取消测速、延后检查和静默核验，无返回值。"""
+    cancel_node_delays()
+
+    # 检测进程退出后再改变路由，防止旧检测结果写回新配置。
+    cancel_deferred_checks()
+    cancel_silent_verify()
 
 def main():
+    """从标准输入读取请求，按操作类型加锁并向标准输出写入 JSON，无返回值。"""
     try:
         request = json.load(sys.stdin)
         DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -4857,9 +5011,7 @@ def main():
             except BlockingIOError:
                 raise RuntimeError('另一个操作正在进行，请稍后重试。') from None
             if request.get('op') in NETWORK_OPS:
-                cancel_node_delays()
-                cancel_deferred_checks()
-                cancel_silent_verify()
+                cancel_network_background_jobs()
             elif request.get('op') in ('verify', 'set_sync_timezone'):
                 # 手动重检与时区开关切换前先中止在途静默核验，避免并发写盘或反写已关闭的时区。
                 cancel_silent_verify()
