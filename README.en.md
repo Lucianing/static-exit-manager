@@ -41,7 +41,7 @@ Many services judge account risk by IP address, and switching IPs too often can 
 **Exit settings**
 - **Route domestic traffic through the static IP too**: everything except local and LAN traffic exits from the static IP.
 - **Time zone follows the exit**: while connected, the system time zone matches the exit IP's location, and is restored when you disconnect.
-- **Chrome in English**: switches Chrome's interface language and the language it requests from websites to English. You can revert it at any time.
+- **Chrome language**: automatically matches Chrome's interface and web request languages to your verified exit IP's country/region, or pins a chosen language; applies automatically on the next Chrome restart without force-closing an active session, and can be reverted anytime.
 - **Direct-connection allowlist**: listed domains (with * and ? wildcards), IPs and apps (including all their helper processes) always use your local network directly. Changes take effect immediately.
 - **Relay-only exceptions**: a shared list across all static IPs (up to 128 domains, URL hosts, IPv4 addresses or aligned CIDRs) whose new connections bypass the static exit and leave through the current relay node without dropping existing connections.
 - **Enterprise VPN gateways** use real IPv4 addresses resolved on the physical interface. Traffic to those IPs bypasses the TUN for every app.

@@ -167,51 +167,578 @@ class BackendTests(unittest.TestCase):
         service.assert_not_called()
         self.assertFalse(b.settings()['sync_timezone'])
 
-    def test_chrome_language_switch_backs_up_and_restores_profiles(self):
+    def test_chrome_language_target_backs_up_apple_languages_and_switches_without_overwriting_original(self):
+        import plistlib
         chrome = self.data / 'chrome'
-        for name, intl in (('Default', {'selected_languages': 'zh-CN,zh', 'other': 1}), ('Profile 1', {'accept_languages': 'zh-TW'}), ('System Profile', {})):
+        resources = self.data / 'chrome-resources'
+        for lproj in ('en', 'en_GB', 'ja', 'de', 'zh_CN', 'zh_TW'):
+            (resources / f'{lproj}.lproj').mkdir(parents=True)
+
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['zh-Hans-CN']}))
+        global_plist = self.data / 'GlobalPreferences.plist'
+        global_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['zh-Hans-CN']}))
+
+        for name, intl in (('Default', {'selected_languages': 'zh-CN,zh', 'other': 1}),
+                           ('Profile 1', {'accept_languages': 'zh-TW'}),
+                           ('System Profile', {})):
             b.put_json(chrome / name / 'Preferences', {'intl': intl, 'keep': name})
-        b.put_json(chrome / 'Synced' / 'Preferences', {'intl': {'selected_languages': 'zh-CN,zh'},
-                                                       'account_values': {'intl': {'accept_languages': 'zh-CN,zh', 'selected_languages': 'zh-CN,zh'}, 'x': 1}})
+        b.put_json(chrome / 'Synced' / 'Preferences', {
+            'intl': {'selected_languages': 'zh-CN,zh'},
+            'account_values': {'intl': {'accept_languages': 'zh-CN,zh', 'selected_languages': 'zh-CN,zh'}, 'x': 1},
+        })
+
         calls = []
+
         def fake_run(args, **kwargs):
-            calls.append(args); return subprocess.CompletedProcess(args, 1, '', '')
-        with patch.object(b, 'CHROME_ROOT', chrome), patch.object(b, 'quit_chrome', return_value=True), \
-             patch.object(b, 'status', return_value={}), patch.object(b.subprocess, 'run', side_effect=fake_run):
-            result = b.dispatch({'op': 'set_browser_language', 'enabled': True})
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: []), \
+             patch.object(b.subprocess, 'run', side_effect=fake_run):
+            b.apply_chrome_language_target('ja-JP')
             default = b.read_json(chrome / 'Default/Preferences', {})
-            self.assertEqual(default['intl'], {'selected_languages': 'en-US,en', 'other': 1})
+            self.assertEqual(default['intl'], {
+                'selected_languages': 'ja-JP,ja',
+                'accept_languages': 'ja-JP,ja',
+                'other': 1,
+            })
             self.assertEqual(default['keep'], 'Default')
-            self.assertEqual(b.read_json(chrome / 'Profile 1/Preferences', {})['intl'], {'selected_languages': 'en-US,en'})
+            self.assertEqual(b.read_json(chrome / 'Profile 1/Preferences', {})['intl'], {
+                'selected_languages': 'ja-JP,ja',
+                'accept_languages': 'ja-JP,ja',
+            })
             self.assertEqual(b.read_json(chrome / 'System Profile/Preferences', {})['intl'], {})
             synced = b.read_json(chrome / 'Synced/Preferences', {})
-            self.assertEqual(synced['account_values'], {'intl': {'selected_languages': 'en-US,en'}, 'x': 1})
-            self.assertEqual(synced['intl'], {'selected_languages': 'en-US,en'})
-            self.assertIn(['/usr/bin/defaults', 'write', 'com.google.Chrome', 'AppleLanguages', '-array', 'en-US'], calls)
-            self.assertIn(['/usr/bin/open', '-a', 'Google Chrome', '--args', '--restore-last-session'], calls)
-            self.assertIn('重新打开', result['message'])
-            # 重复开启不能用英文覆盖原备份。
-            b.dispatch({'op': 'set_browser_language', 'enabled': True})
-            b.dispatch({'op': 'set_browser_language', 'enabled': False})
+            self.assertEqual(synced['account_values'], {
+                'intl': {'selected_languages': 'ja-JP,ja', 'accept_languages': 'ja-JP,ja'},
+                'x': 1,
+            })
+            self.assertIn(['/usr/bin/defaults', 'write', 'com.google.Chrome', 'AppleLanguages', '-array', 'ja-JP'], calls)
+
+            # 连续切换到其他语言不能覆盖首次备份的原始快照。
+            b.apply_chrome_language_target('de-DE')
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl']['selected_languages'], 'de-DE,de')
+            self.assertIn(['/usr/bin/defaults', 'write', 'com.google.Chrome', 'AppleLanguages', '-array', 'de-DE'], calls)
+
+            b.apply_chrome_language_target('restore')
             self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl'], {'selected_languages': 'zh-CN,zh', 'other': 1})
             self.assertEqual(b.read_json(chrome / 'Profile 1/Preferences', {})['intl'], {'accept_languages': 'zh-TW'})
-            self.assertEqual(b.read_json(chrome / 'Synced/Preferences', {})['account_values']['intl'], {'accept_languages': 'zh-CN,zh', 'selected_languages': 'zh-CN,zh'})
-            self.assertIn(['/usr/bin/defaults', 'delete', 'com.google.Chrome', 'AppleLanguages'], calls)
+            self.assertEqual(b.read_json(chrome / 'Synced/Preferences', {})['account_values']['intl'], {
+                'accept_languages': 'zh-CN,zh',
+                'selected_languages': 'zh-CN,zh',
+            })
+            self.assertIn(['/usr/bin/defaults', 'write', 'com.google.Chrome', 'AppleLanguages', '-array', 'zh-Hans-CN'], calls)
             self.assertFalse((self.data / b.CHROME_LANGUAGE_BACKUP).exists())
-            self.assertFalse(b.settings()['browser_language'])
 
-    def test_chrome_language_upgrades_old_backup_with_account_scope(self):
+    def test_chrome_language_upgrades_v1_backup_without_capturing_applied_en_us_apple_languages(self):
+        import plistlib
         chrome = self.data / 'chrome'
-        b.put_json(chrome / 'P' / 'Preferences', {'intl': {'selected_languages': 'en-US,en'},
-                                                  'account_values': {'intl': {'selected_languages': 'zh-CN,zh'}}})
+        resources = self.data / 'chrome-resources'
+        for lproj in ('en', 'ja'):
+            (resources / f'{lproj}.lproj').mkdir(parents=True)
+
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-US']}))
+
+        b.put_json(chrome / 'P' / 'Preferences', {
+            'intl': {'selected_languages': 'en-US,en'},
+            'account_values': {'intl': {'selected_languages': 'zh-CN,zh'}},
+        })
         b.put_json(self.data / b.CHROME_LANGUAGE_BACKUP, {'P': {'selected_languages': 'zh-CN,zh'}})
-        with patch.object(b, 'CHROME_ROOT', chrome), patch.object(b.subprocess, 'run'):
-            b.apply_chrome_language(True)
-            self.assertEqual(b.read_json(chrome / 'P/Preferences', {})['account_values']['intl'], {'selected_languages': 'en-US,en'})
-            b.apply_chrome_language(False)
+
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, chrome_pids=lambda: []), \
+             patch.object(b.subprocess, 'run', side_effect=fake_run):
+            b.apply_chrome_language_target('ja-JP')
+            self.assertEqual(b.read_json(chrome / 'P/Preferences', {})['account_values']['intl'], {
+                'selected_languages': 'ja-JP,ja',
+                'accept_languages': 'ja-JP,ja',
+            })
+            b.apply_chrome_language_target('restore')
+
         restored = b.read_json(chrome / 'P/Preferences', {})
         self.assertEqual(restored['intl'], {'selected_languages': 'zh-CN,zh'})
         self.assertEqual(restored['account_values']['intl'], {'selected_languages': 'zh-CN,zh'})
+        self.assertIn(['/usr/bin/defaults', 'delete', 'com.google.Chrome', 'AppleLanguages'], calls)
+
+    def test_chrome_offline_ready_blocks_dangling_singleton_lock_and_inspection_handles_folding(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        chrome.mkdir(parents=True)
+        resources = self.data / 'chrome-resources'
+        (resources / 'en.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        global_plist = self.data / 'GlobalPreferences.plist'
+        global_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['zh-Hans-CN']}))
+
+        lock_link = chrome / 'SingletonLock'
+        os.symlink('mac.local-999999', lock_link)
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: []):
+            self.assertFalse(b.chrome_offline_ready())
+            self.assertTrue(os.path.lexists(lock_link))
+            lock_link.unlink()
+            self.assertTrue(b.chrome_offline_ready())
+
+            # Chrome 将 en-US,en 折叠存为 en 时不误报偏移；真实改成 zh-CN 或 en-GB 时检出偏移。
+            chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-US']}))
+            b.put_json(chrome / 'Default/Preferences', {
+                'intl': {'selected_languages': 'en', 'accept_languages': 'en'},
+            })
+            inspected = b.inspect_chrome_language({
+                'browser_language': True,
+                'browser_language_mode': 'en-US',
+                'browser_language_applied': 'en-US',
+                'browser_language_pending': '',
+            })
+            self.assertFalse(inspected['browser_language_drifted'])
+            self.assertEqual(inspected['browser_language_live'], 'en-US')
+
+            chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['ja-JP']}))
+            b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'ja'}})
+            ja_inspected = b.inspect_chrome_language({
+                'browser_language': True,
+                'browser_language_mode': 'ja-JP',
+                'browser_language_applied': 'ja-JP',
+                'browser_language_pending': '',
+            })
+            self.assertFalse(ja_inspected['browser_language_drifted'])
+
+            b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'zh-CN,zh'}})
+            drifted_web = b.inspect_chrome_language({
+                'browser_language': True,
+                'browser_language_mode': 'ja-JP',
+                'browser_language_applied': 'ja-JP',
+                'browser_language_pending': '',
+            })
+            self.assertTrue(drifted_web['browser_language_drifted'])
+
+            chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-GB']}))
+            b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'en-GB,en'}})
+            drifted_region = b.inspect_chrome_language({
+                'browser_language': True,
+                'browser_language_mode': 'en-US',
+                'browser_language_applied': 'en-US',
+                'browser_language_pending': '',
+            })
+            self.assertTrue(drifted_region['browser_language_drifted'])
+
+        self.assertEqual(b.resolve_country_chrome_locale('JP'), ('ja-JP', False))
+        self.assertEqual(b.resolve_country_chrome_locale('GB'), ('en-GB', False))
+        self.assertEqual(b.resolve_country_chrome_locale('AE'), ('en-US', True))
+        self.assertEqual(b.resolve_country_chrome_locale(''), ('', False))
+
+    def test_chrome_language_legacy_enabled_migrates_to_fixed_en_us_without_auto_switching(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        resources = self.data / 'chrome-resources'
+        (resources / 'en.lproj').mkdir(parents=True)
+        (resources / 'ja.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-US']}))
+        global_plist = self.data / 'GlobalPreferences.plist'
+        b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'en-US,en'}})
+        b.put_json(self.data / b.CHROME_LANGUAGE_BACKUP, {'Default': {'selected_languages': 'zh-CN,zh'}})
+        b.put_json(self.data / 'settings.json', {
+            **self.preferences,
+            'browser_language': True,
+            'last_verified_ip': '133.157.100.239',
+        })
+        b.put_json(self.data / b.EXIT_LOCATION_CACHE_FILE, {
+            'version': b.EXIT_LOCATION_CACHE_VERSION,
+            'entries': {
+                '133.157.100.239': {
+                    'attempted_at': b.time.time(),
+                    'location': {
+                        'ip': '133.157.100.239', 'status': 'ok', 'country': '日本', 'country_code': 'JP',
+                        'region': '东京都', 'city': '东京', 'source': 'ipinfo.io', 'fetched_at': b.now(),
+                    },
+                },
+            },
+        })
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: []), \
+             patch.object(b, 'service_status', return_value={'running': True, 'tun': True, 'service_status': 'enabled'}), \
+             patch.object(b.subprocess, 'run') as run_mock:
+            state = b.status()
+            self.assertTrue(state['browser_language'])
+            self.assertEqual(state['browser_language_mode'], 'en-US')
+            self.assertEqual(state['browser_language_applied'], 'en-US')
+            b.reconcile_auto_browser_language_on_verified_ip('133.157.100.239')
+            run_mock.assert_not_called()
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl']['selected_languages'], 'en-US,en')
+
+        b.put_json(self.data / 'settings.json', self.preferences)
+        self.assertEqual(b.normalized_browser_language_mode(b.settings()), 'auto')
+
+    def test_chrome_language_online_queues_pending_clears_when_reverted_and_flushes_on_quit(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        resources = self.data / 'chrome-resources'
+        for lproj in ('en', 'ja', 'zh_CN'):
+            (resources / f'{lproj}.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-US']}))
+        global_plist = self.data / 'GlobalPreferences.plist'
+        b.put_json(chrome / 'Default/Preferences', {
+            'intl': {'selected_languages': 'en-US,en', 'accept_languages': 'en-US,en'},
+        })
+        b.put_json(self.data / b.CHROME_LANGUAGE_BACKUP, {
+            'version': 2,
+            'apple_languages': {'present': False, 'values': []},
+            'profiles': {'Default': {'intl': {'selected_languages': 'zh-CN,zh'}}},
+        })
+        b.put_json(self.data / 'settings.json', {
+            **self.preferences,
+            'browser_language': True,
+            'browser_language_mode': 'en-US',
+            'browser_language_applied': 'en-US',
+        })
+
+        running_pids = [4321]
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: list(running_pids)), \
+             patch.object(b, 'service_status', return_value={'running': False, 'tun': False, 'service_status': 'enabled'}), \
+             patch.object(b, 'quit_chrome', side_effect=AssertionError('在线非强制模式禁止退出 Chrome')), \
+             patch.object(b.subprocess, 'run', side_effect=fake_run):
+            queued = b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'ja-JP'})
+            self.assertEqual(queued['browser_language_pending'], 'ja-JP')
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl']['selected_languages'], 'en-US,en')
+            self.assertEqual(calls, [])
+
+            # 未重启又切回当前已生效的 en-US，pending 立即清零。
+            reverted = b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'en-US'})
+            self.assertEqual(reverted['browser_language_pending'], '')
+
+            b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'ja-JP'})
+            running_pids.clear()
+            flushed = b.dispatch({'op': 'flush_browser_language'})
+            self.assertTrue(flushed['flushed'])
+            self.assertEqual(flushed['browser_language_pending'], '')
+            self.assertEqual(flushed['browser_language_applied'], 'ja-JP')
+            self.assertEqual(flushed['browser_language_live'], 'ja-JP')
+            self.assertFalse(flushed['browser_language_drifted'])
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl']['selected_languages'], 'ja-JP,ja')
+            self.assertIn(['/usr/bin/defaults', 'write', 'com.google.Chrome', 'AppleLanguages', '-array', 'ja-JP'], calls)
+
+            # 在线关闭开关记为 restore，保留备份直到 Chrome 退出落盘。
+            chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['ja-JP']}))
+            running_pids.append(5678)
+            pending_restore = b.dispatch({'op': 'set_browser_language', 'enabled': False})
+            self.assertFalse(pending_restore['browser_language'])
+            self.assertEqual(pending_restore['browser_language_pending'], 'restore')
+            self.assertTrue((self.data / b.CHROME_LANGUAGE_BACKUP).exists())
+
+            running_pids.clear()
+            restored = b.dispatch({'op': 'flush_browser_language'})
+            self.assertTrue(restored['flushed'])
+            self.assertEqual(restored['browser_language_pending'], '')
+            self.assertEqual(restored['browser_language_applied'], '')
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl'], {'selected_languages': 'zh-CN,zh'})
+            self.assertFalse((self.data / b.CHROME_LANGUAGE_BACKUP).exists())
+
+    def test_chrome_language_restart_now_reopens_or_refuses_stale_singleton_lock(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        resources = self.data / 'chrome-resources'
+        (resources / 'ja.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        global_plist = self.data / 'GlobalPreferences.plist'
+        b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'zh-CN,zh'}})
+
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: []), \
+             patch.object(b, 'service_status', return_value={'running': False, 'tun': False, 'service_status': 'enabled'}), \
+             patch.object(b, 'quit_chrome', return_value=True), \
+             patch.object(b.time, 'sleep'), \
+             patch.object(b.subprocess, 'run', side_effect=fake_run):
+            result = b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'ja-JP', 'restart_now': True})
+            self.assertEqual(result['browser_language_applied'], 'ja-JP')
+            self.assertIn(['/usr/bin/open', '-a', 'Google Chrome', '--args', '--restore-last-session'], calls)
+
+            # 残留 SingletonLock 时拒绝强写且不代删锁文件。
+            lock_link = chrome / 'SingletonLock'
+            os.symlink('mac.local-999999', lock_link)
+            calls.clear()
+            with self.assertRaisesRegex(RuntimeError, '锁文件尚未释放'):
+                b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'en-US', 'restart_now': True})
+            self.assertTrue(os.path.lexists(lock_link))
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl']['selected_languages'], 'ja-JP,ja')
+            self.assertEqual(b.settings()['browser_language_pending'], 'en-US')
+
+    def test_chrome_language_auto_follows_cached_exit_ip_and_converges_on_async_exit_location(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        resources = self.data / 'chrome-resources'
+        for lproj in ('en', 'en_GB', 'ja'):
+            (resources / f'{lproj}.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        global_plist = self.data / 'GlobalPreferences.plist'
+        b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'zh-CN,zh'}})
+        b.put_json(self.data / 'settings.json', {
+            **self.preferences,
+            'browser_language': True,
+            'browser_language_mode': 'auto',
+            'last_verified_ip': '133.157.100.239',
+        })
+        b.put_json(self.data / b.EXIT_LOCATION_CACHE_FILE, {
+            'version': b.EXIT_LOCATION_CACHE_VERSION,
+            'entries': {
+                '133.157.100.239': {
+                    'attempted_at': b.time.time(),
+                    'location': {
+                        'ip': '133.157.100.239', 'status': 'ok', 'country': '日本', 'country_code': 'JP',
+                        'region': '东京都', 'city': '东京', 'source': 'ipinfo.io', 'fetched_at': b.now(),
+                    },
+                },
+            },
+        })
+
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: []), \
+             patch.object(b, 'service_status', return_value={'running': True, 'tun': True, 'service_status': 'enabled'}), \
+             patch.object(b, 'fetch_exit_location') as fetch_loc, \
+             patch.object(b.subprocess, 'run', side_effect=fake_run):
+            # 1. 本地缓存已命中时零网络请求直接写 ja-JP。
+            b.reconcile_auto_browser_language_on_verified_ip('133.157.100.239')
+            fetch_loc.assert_not_called()
+            self.assertEqual(b.settings()['browser_language_applied'], 'ja-JP')
+            self.assertEqual(b.settings()['browser_language_country_code'], 'JP')
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl']['selected_languages'], 'ja-JP,ja')
+
+            # 2. 切到未缓存的新出口 IP：连接钩子不发网络请求；异步 exit_location 返回 GB 后自动收敛为 en-GB。
+            chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['ja-JP']}))
+            prefs = b.settings()
+            prefs['last_verified_ip'] = '151.101.1.69'
+            b.put_json(self.data / 'settings.json', prefs)
+            b.reconcile_auto_browser_language_on_verified_ip('151.101.1.69')
+            fetch_loc.assert_not_called()
+            self.assertEqual(b.settings()['browser_language_country_code'], '')
+
+            fetch_loc.return_value = {
+                'ip': '151.101.1.69', 'status': 'ok', 'country': '英国', 'country_code': 'GB',
+                'region': '伦敦', 'city': '伦敦', 'source': 'ipinfo.io', 'fetched_at': b.now(),
+            }
+            loc_reply = b.dispatch({'op': 'exit_location', 'ip': '151.101.1.69'})
+            self.assertEqual(loc_reply['browser_language_target'], 'en-GB')
+            self.assertEqual(loc_reply['browser_language_applied'], 'en-GB')
+            self.assertFalse(loc_reply['browser_language_fallback'])
+            self.assertEqual(b.read_json(chrome / 'Default/Preferences', {})['intl']['selected_languages'], 'en-GB,en')
+
+            # 3. RTL 国家（阿联酋 AE）自动保守回退至 en-US 并标记 fallback=True。
+            chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-GB']}))
+            prefs = b.settings()
+            prefs['last_verified_ip'] = '185.199.108.15'
+            b.put_json(self.data / 'settings.json', prefs)
+            fetch_loc.return_value = {
+                'ip': '185.199.108.15', 'status': 'ok', 'country': '阿联酋', 'country_code': 'AE',
+                'region': '迪拜', 'city': '迪拜', 'source': 'ipinfo.io', 'fetched_at': b.now(),
+            }
+            rtl_reply = b.dispatch({'op': 'exit_location', 'ip': '185.199.108.15'})
+            self.assertEqual(rtl_reply['browser_language_target'], 'en-US')
+            self.assertEqual(rtl_reply['browser_language_applied'], 'en-US')
+            self.assertTrue(rtl_reply['browser_language_fallback'])
+
+    def test_chrome_language_edge_transitions_v1_mode_switch_stopped_auto_and_matching_live(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        resources = self.data / 'chrome-resources'
+        for lproj in ('en', 'ja', 'zh_CN'):
+            (resources / f'{lproj}.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        global_plist = self.data / 'GlobalPreferences.plist'
+
+        # 1. v1 老用户在线先切 ja-JP 再切回 en-US：必须保留 applied='en-US' 并自动清空 pending。
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-US']}))
+        b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'en-US,en'}})
+        b.put_json(self.data / b.CHROME_LANGUAGE_BACKUP, {'Default': {'selected_languages': 'zh-CN,zh'}})
+        b.put_json(self.data / 'settings.json', {**self.preferences, 'browser_language': True})
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: [9001]), \
+             patch.object(b, 'service_status', return_value={'running': False, 'tun': False, 'service_status': 'enabled'}):
+            first = b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'ja-JP'})
+            self.assertEqual(first['browser_language_pending'], 'ja-JP')
+            self.assertEqual(first['browser_language_applied'], 'en-US')
+            reverted = b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'en-US'})
+            self.assertEqual(reverted['browser_language_pending'], '')
+            self.assertEqual(reverted['browser_language_applied'], 'en-US')
+
+        # 2. 仅 AppleLanguages 偏移（网页仍为 ja-JP，UI 被改为 zh-Hans-CN）：live 应报告偏移后的 zh-CN。
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['zh-Hans-CN']}))
+        b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'ja-JP,ja'}})
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: [9001]):
+            ui_drift = b.inspect_chrome_language({
+                'browser_language': True,
+                'browser_language_mode': 'ja-JP',
+                'browser_language_applied': 'ja-JP',
+                'browser_language_pending': '',
+            })
+            self.assertTrue(ui_drift['browser_language_drifted'])
+            self.assertEqual(ui_drift['browser_language_live'], 'zh-CN')
+
+        # 3. 已断开连接（running=False）时处于 auto 模式：target 应为空且不误报不可执行的 drifted。
+        b.put_json(self.data / 'settings.json', {
+            **self.preferences,
+            'browser_language': True,
+            'browser_language_mode': 'auto',
+            'browser_language_applied': 'ja-JP',
+            'browser_language_country_code': 'JP',
+            'last_verified_ip': '133.157.100.239',
+        })
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: [9001]), \
+             patch.object(b, 'service_status', return_value={'running': False, 'tun': False, 'service_status': 'enabled'}):
+            stopped_state = b.status()
+            self.assertEqual(stopped_state['browser_language_target'], '')
+            self.assertEqual(stopped_state['browser_language_country_code'], '')
+            self.assertFalse(stopped_state['browser_language_drifted'])
+
+        # 4. 首次开启（无备份、applied 为空）且运行中的 Chrome 本身已是目标语言：不产生自我矛盾的 pending。
+        (self.data / b.CHROME_LANGUAGE_BACKUP).unlink(missing_ok=True)
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['zh-Hans-CN']}))
+        b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'zh-CN,zh'}})
+        b.put_json(self.data / 'settings.json', self.preferences)
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: [9001]), \
+             patch.object(b, 'service_status', return_value={'running': False, 'tun': False, 'service_status': 'enabled'}):
+            already_same = b.dispatch({'op': 'set_browser_language', 'enabled': True, 'mode': 'zh-CN'})
+            self.assertEqual(already_same['browser_language_pending'], '')
+            turned_off = b.dispatch({'op': 'set_browser_language', 'enabled': False})
+            self.assertEqual(turned_off['browser_language_pending'], '')
+
+    def test_chrome_language_cfprefsd_coherence_and_defaults_write_failure(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        resources = self.data / 'chrome-resources'
+        (resources / 'ja.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        global_plist = self.data / 'GlobalPreferences.plist'
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-US']}))
+        b.put_json(chrome / 'Default/Preferences', {'intl': {'selected_languages': 'fr-FR,fr'}})
+
+        def export_cfprefs(args, **kwargs):
+            if args[:4] == ['/usr/bin/defaults', 'export', 'com.google.Chrome', '-']:
+                return subprocess.CompletedProcess(args, 0, plistlib.dumps({'AppleLanguages': ['fr-FR']}), b'')
+            return subprocess.CompletedProcess(args, 1, b'', b'defaults write failed')
+
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, DEFAULT_CHROME_PREFS_PLIST=chrome_plist,
+                            GLOBAL_PREFS_PLIST=global_plist, chrome_pids=lambda: []), \
+             patch.object(b.subprocess, 'run', side_effect=export_cfprefs):
+            # cfprefsd 内存态优先于尚未落盘的旧 plist 文件。
+            inspected = b.inspect_chrome_language({
+                'browser_language': True,
+                'browser_language_mode': 'fr-FR',
+                'browser_language_applied': 'fr-FR',
+                'browser_language_pending': '',
+            })
+            self.assertFalse(inspected['browser_language_drifted'])
+            self.assertEqual(inspected['browser_language_live'], 'fr-FR')
+
+            # defaults write 返回非零退出码时拒绝静默标记成功。
+            with self.assertRaisesRegex(RuntimeError, '写入 Chrome 界面语言失败'):
+                b.apply_chrome_language_target('ja-JP')
+
+    def test_chrome_language_non_restart_stale_lock_uncached_auto_pending_and_profile_fallbacks(self):
+        import plistlib
+        chrome = self.data / 'chrome'
+        resources = self.data / 'chrome-resources'
+        (resources / 'en.lproj').mkdir(parents=True)
+        chrome_plist = self.data / 'com.google.Chrome.plist'
+        global_plist = self.data / 'GlobalPreferences.plist'
+        b.put_json(chrome / 'Default/Preferences', {})
+        b.put_json(chrome / 'Profile 1/Preferences', {'intl': {'selected_languages': 'vi-VN,vi'}})
+
+        # 1. Default/Preferences 为空骨架时继续读取后续 Profile；缺失 vi.lproj 回退 en-US 不误报偏移。
+        chrome_plist.write_bytes(plistlib.dumps({'AppleLanguages': ['en-US']}))
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: []):
+            inspected = b.inspect_chrome_language({
+                'browser_language': True,
+                'browser_language_mode': 'vi-VN',
+                'browser_language_applied': 'vi-VN',
+                'browser_language_pending': '',
+            })
+            self.assertEqual(inspected['browser_language_live'], 'vi-VN')
+            self.assertFalse(inspected['browser_language_drifted'])
+
+        # 2. 非重启立即同步（fail_on_stale_lock=True, restart_now=False）遇到残留锁时报错且绝不调用 quit_chrome。
+        lock_link = chrome / 'SingletonLock'
+        os.symlink('mac.local-999999', lock_link)
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: []), \
+             patch.object(b, 'service_status', return_value={'running': False, 'tun': False, 'service_status': 'enabled'}), \
+             patch.object(b, 'quit_chrome', side_effect=AssertionError('非重启模式禁止调用 quit_chrome')):
+            with self.assertRaisesRegex(RuntimeError, '锁文件尚未释放'):
+                b.dispatch({
+                    'op': 'set_browser_language',
+                    'enabled': True,
+                    'mode': 'en-US',
+                    'restart_now': False,
+                    'fail_on_stale_lock': True,
+                })
+            self.assertEqual(b.settings()['browser_language_pending'], 'en-US')
+        lock_link.unlink()
+
+        # 3. auto 模式下从已缓存国家切至未缓存新出口 IP 时，同步清除旧国家遗留的 pending 语言。
+        b.put_json(self.data / 'settings.json', {
+            **self.preferences,
+            'browser_language': True,
+            'browser_language_mode': 'auto',
+            'browser_language_applied': 'en-US',
+            'browser_language_pending': 'ja-JP',
+            'browser_language_country_code': 'JP',
+            'last_verified_ip': '151.101.1.69',
+        })
+        with patch.multiple(b, CHROME_ROOT=chrome, CHROME_APP_RESOURCES=resources,
+                            CHROME_PREFS_PLIST=chrome_plist, GLOBAL_PREFS_PLIST=global_plist,
+                            chrome_pids=lambda: [4321]):
+            changed = b.reconcile_auto_browser_language_on_verified_ip('151.101.1.69')
+            self.assertTrue(changed)
+            self.assertEqual(b.settings()['browser_language_country_code'], '')
+            self.assertEqual(b.settings()['browser_language_pending'], '')
 
     def test_timezone_validation_rejects_untrusted_values(self):
         self.assertTrue(b.valid_timezone('America/Los_Angeles'))

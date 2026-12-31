@@ -362,6 +362,75 @@ struct VerifiedExitKey: Equatable {
     let selectionVersion: Int?
 }
 
+/// 内置 Chrome 语言选项定义，与后端 CHROME_LOCALE_SPECS 白名单保持一致。
+struct ChromeLocaleOption: Identifiable {
+    static let autoMode = "auto"
+    static let chromeBundleID = "com.google.Chrome"
+
+    static let all: [ChromeLocaleOption] = [
+        ChromeLocaleOption(code: "en-US", label: "English (US)"),
+        ChromeLocaleOption(code: "en-GB", label: "English (UK)"),
+        ChromeLocaleOption(code: "ja-JP", label: "日本語"),
+        ChromeLocaleOption(code: "ko-KR", label: "한국어"),
+        ChromeLocaleOption(code: "zh-TW", label: "繁體中文 (台灣)"),
+        ChromeLocaleOption(code: "zh-HK", label: "繁體中文 (香港)"),
+        ChromeLocaleOption(code: "zh-CN", label: "简体中文"),
+        ChromeLocaleOption(code: "de-DE", label: "Deutsch"),
+        ChromeLocaleOption(code: "fr-FR", label: "Français"),
+        ChromeLocaleOption(code: "es-ES", label: "Español"),
+        ChromeLocaleOption(code: "es-419", label: "Español (Latinoamérica)"),
+        ChromeLocaleOption(code: "pt-BR", label: "Português (Brasil)"),
+        ChromeLocaleOption(code: "pt-PT", label: "Português (Portugal)"),
+        ChromeLocaleOption(code: "it-IT", label: "Italiano"),
+        ChromeLocaleOption(code: "nl-NL", label: "Nederlands"),
+        ChromeLocaleOption(code: "ru-RU", label: "Русский"),
+        ChromeLocaleOption(code: "th-TH", label: "ไทย"),
+        ChromeLocaleOption(code: "vi-VN", label: "Tiếng Việt"),
+        ChromeLocaleOption(code: "id-ID", label: "Bahasa Indonesia"),
+        ChromeLocaleOption(code: "tr-TR", label: "Türkçe")
+    ]
+
+    let code: String
+    let label: String
+    var id: String { code }
+
+    /// 按语言代码查询人类可读的展示名，可选附加括号语言码。
+    /// - Parameters:
+    ///   - code: 语言代码（如 `ja-JP`）。
+    ///   - includeCode: 是否在名称后附带 `(<code)`。
+    /// - Returns: 本地化或内置语言展示名；空代码返回空串。
+    static func displayLabel(for code: String, includeCode: Bool = false) -> String {
+        guard !code.isEmpty else { return "" }
+
+        if let matched = all.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame }) {
+            return includeCode ? "\(matched.label) (\(matched.code))" : matched.label
+        }
+
+        let localized = Locale(identifier: "zh_Hans_CN").localizedString(forIdentifier: code) ?? code
+        if includeCode && localized != code {
+            return "\(localized) (\(code))"
+        }
+
+        return localized
+    }
+
+    /// 检查当前是否存在尚未退出的 Google Chrome 应用实例。
+    static var isChromeRunningLive: Bool {
+        NSRunningApplication
+            .runningApplications(withBundleIdentifier: chromeBundleID)
+            .contains { !$0.isTerminated }
+    }
+
+    /// 将两位 ISO 国家代码转换为简体中文国家或地区名称。
+    /// - Parameter countryCode: 两位大写国家代码。
+    /// - Returns: 中文国家/地区名；为空时返回空串。
+    static func localizedRegionName(for countryCode: String) -> String {
+        guard !countryCode.isEmpty else { return "" }
+
+        return Locale(identifier: "zh_Hans_CN").localizedString(forRegionCode: countryCode) ?? countryCode
+    }
+}
+
 @MainActor final class Model: ObservableObject {
     static let autoRelayValue = "自动选择"
     static let autoRelayDisplayTitle = "自动选择（最快节点）"
@@ -420,6 +489,10 @@ struct VerifiedExitKey: Equatable {
     private var verifyEpoch = 0
     private var darwinDebounceTask: Task<Void, Never>?
     private var darwinObserverRegistered = false
+    private var chromeFlushTask: Task<Void, Never>?
+    private var chromeStatusRefreshTask: Task<Void, Never>?
+    private var browserLanguageVersion = 0
+    private var chromeWorkspaceObservers: [NSObjectProtocol] = []
     private var unavailableNoticeKey = ""
     @Published var configuredServer = ""
     @Published var updateCheckResult: UpdateCheckResult?
@@ -507,6 +580,16 @@ struct VerifiedExitKey: Equatable {
     @Published var routeExcludePending = false
     @Published var supportsRouteExclude = false
     @Published var browserLanguage = false
+    @Published var browserLanguageMode = ChromeLocaleOption.autoMode
+    @Published var browserLanguageTarget = ""
+    @Published var browserLanguageApplied = ""
+    @Published var browserLanguagePending = ""
+    @Published var browserLanguageLive = ""
+    @Published var browserLanguageDrifted = false
+    @Published var browserLanguageFallback = false
+    @Published var browserLanguageCountryCode = ""
+    @Published var chromeInstalled = true
+    @Published var chromeRunning = false
     /// 网络服务当前套用的出口时区；空表示系统时区未被修改。
     @Published var appliedTimezone = ""
     /// 启动时即捕获当前可执行文件 inode，后续用于检测磁盘应用包是否被覆盖替换。
@@ -564,6 +647,7 @@ struct VerifiedExitKey: Equatable {
 
     init() {
         registerDarwinObserver()
+        registerChromeWorkspaceObservers()
     }
 
     deinit {
@@ -575,12 +659,123 @@ struct VerifiedExitKey: Equatable {
                 nil
             )
         }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for token in chromeWorkspaceObservers {
+            workspaceCenter.removeObserver(token)
+        }
         darwinDebounceTask?.cancel()
+        chromeFlushTask?.cancel()
+        chromeStatusRefreshTask?.cancel()
         autoStatusPollTask?.cancel()
         silentVerifyTask?.cancel()
         silentVerifyRetryTask?.cancel()
         latencySchedule?.cancel()
         latencyKickoff?.cancel()
+    }
+
+    /// 监听 Google Chrome 进程的启动与退出：退出满 700ms 且未自重启时静默把待生效语言写入磁盘。
+    private func registerChromeWorkspaceObservers() {
+        guard chromeWorkspaceObservers.isEmpty else { return }
+
+        let center = NSWorkspace.shared.notificationCenter
+        let launchToken = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == ChromeLocaleOption.chromeBundleID else {
+                return
+            }
+
+            Task { @MainActor [weak self] in
+                self?.handleChromeDidLaunch()
+            }
+        }
+
+        let terminateToken = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == ChromeLocaleOption.chromeBundleID else {
+                return
+            }
+
+            Task { @MainActor [weak self] in
+                self?.handleChromeDidTerminate()
+            }
+        }
+
+        chromeWorkspaceObservers = [launchToken, terminateToken]
+    }
+
+    /// Chrome 重新拉起（如自动更新瞬时自重启）时立即取消待落盘任务，避免与启动读盘产生竞态。
+    private func handleChromeDidLaunch() {
+        chromeFlushTask?.cancel()
+        chromeFlushTask = nil
+        if !chromeRunning {
+            chromeRunning = true
+        }
+    }
+
+    /// Chrome 退出后启动 700ms 防自重启静默窗口，到期确认仍离线后再通知后端原子落盘。
+    private func handleChromeDidTerminate() {
+        if chromeRunning {
+            chromeRunning = false
+        }
+        scheduleChromeLanguageFlush()
+    }
+
+    /// 调度 700ms 静默等待后的后台待生效 Chrome 语言落盘任务。
+    private func scheduleChromeLanguageFlush() {
+        guard !browserLanguagePending.isEmpty else { return }
+
+        chromeFlushTask?.cancel()
+        let capturedVersion = browserLanguageVersion
+        chromeFlushTask = Task { [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.chromeFlushTask = nil
+                }
+            }
+
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled, let self, self.browserLanguageVersion == capturedVersion,
+                  !self.chromeRunning, !self.browserLanguagePending.isEmpty else {
+                return
+            }
+
+            let reply = await backendReply(["op": "flush_browser_language"])
+            guard !Task.isCancelled, self.browserLanguageVersion == capturedVersion else { return }
+
+            if reply["ok"] as? Bool == true, reply["flushed"] as? Bool == true {
+                self.apply(reply, forOp: "flush_browser_language")
+            }
+        }
+    }
+
+    /// 窗口回到前台且空闲时只读刷新一次 Chrome 语言同步态，反映用户在 Chrome 内或系统设置中的外部变更。
+    private func refreshChromeLanguageStateIfIdle() {
+        guard !busy, !checking else { return }
+
+        chromeStatusRefreshTask?.cancel()
+        let capturedVersion = operationVersion
+        chromeStatusRefreshTask = Task { [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.chromeStatusRefreshTask = nil
+                }
+            }
+
+            guard let self else { return }
+            let reply = await backendReply(["op": "status"])
+            guard !Task.isCancelled, !self.busy, self.operationVersion == capturedVersion,
+                  reply["ok"] as? Bool == true else { return }
+
+            self.applyBrowserLanguageFields(reply)
+        }
     }
 
     /// 注册系统 Darwin 通知监听，在后台也由特权服务零轮询唤醒状态同步。
@@ -664,6 +859,7 @@ struct VerifiedExitKey: Equatable {
             if shouldSyncLinkStatus && !busy {
                 Task { await self.syncLinkStatusOnce() }
             }
+            refreshChromeLanguageStateIfIdle()
             startLatencySchedule()
             // 距上次后台测速超过 10 分钟（或尚未测过）且满足门控时，回前台按需补测 1 轮。
             if backgroundLatencyAllowed && (lastBackgroundLatency.map { Date().timeIntervalSince($0) >= 600 } ?? true) {
@@ -982,11 +1178,33 @@ struct VerifiedExitKey: Equatable {
               "refresh_gateways": refreshGateways, "id": profileID, "relay": currentRelay], completion: completion)
     }
 
-    /// 系统时区跟随出口：已连接时立即设置或恢复，刷新网页即可生效；未连接时只记住设置。
-    /// Chrome 网页与界面语言改为 en-US 或还原；Chrome 运行中会被正常退出、修改后恢复会话重开。
-    func setBrowserLanguage(_ enabled: Bool) {
-        guard enabled != browserLanguage, !busy else { return }
-        call(["op": "set_browser_language", "enabled": enabled])
+    /// 更新 Chrome 语言接管开关与模式；默认不退出运行中的 Chrome，仅在用户确认立即重开时传 `restartNow: true`。
+    /// - Parameters:
+    ///   - enabled: 是否启用 Chrome 语言接管。
+    ///   - mode: `"auto"`（跟随出口IP）或内置固定语言码；为空时沿用当前模式。
+    ///   - restartNow: 是否立即正常退出并恢复会话重开 Chrome。
+    ///   - failOnStaleLock: 非重启立即同步时若无 Chrome 进程但存在残留锁，是否显式提示锁未释放。
+    func setBrowserLanguage(
+        enabled: Bool,
+        mode: String? = nil,
+        restartNow: Bool = false,
+        failOnStaleLock: Bool = false
+    ) {
+        guard !busy else { return }
+
+        let targetMode = mode ?? browserLanguageMode
+        var request: [String: Any] = [
+            "op": "set_browser_language",
+            "enabled": enabled,
+            "mode": targetMode
+        ]
+        if restartNow {
+            request["restart_now"] = true
+        }
+        if failOnStaleLock {
+            request["fail_on_stale_lock"] = true
+        }
+        call(request)
     }
 
     func setSyncTimezone(_ enabled: Bool) {
@@ -1823,6 +2041,13 @@ struct VerifiedExitKey: Equatable {
         let op = request["op"] as? String ?? ""
         operationVersion += 1
         stopAutoStatusPolling()
+        chromeStatusRefreshTask?.cancel()
+        chromeStatusRefreshTask = nil
+        if op == "set_browser_language" {
+            browserLanguageVersion += 1
+            chromeFlushTask?.cancel()
+            chromeFlushTask = nil
+        }
         // 仅中转名单由后端在确需重载时取消在途检测，界面按回包代次更新。
         let cancelsSilentVerify = [
             "start", "switch", "stop", "restore", "select_subscription",
@@ -1843,6 +2068,7 @@ struct VerifiedExitKey: Equatable {
             error = false
         }
 
+        let restartingChrome = op == "set_browser_language" && request["restart_now"] as? Bool == true && chromeRunning
         let labels = [
             "status": "正在读取本机配置…", "select_subscription": "正在切换订阅…",
             "switch": running ? "正在验证并切换出口…" : "正在保存出口选择…",
@@ -1851,7 +2077,7 @@ struct VerifiedExitKey: Equatable {
             "set_whitelist": running ? "正在更新直连白名单并验证…" : "正在保存直连白名单…",
             "set_relay_only_targets": "正在保存仅走中转名单…",
             "set_route_exclude": running ? "正在更新网关与网段并验证…" : "正在保存网关与网段…",
-            "set_browser_language": "正在退出 Chrome 并修改语言…",
+            "set_browser_language": restartingChrome ? "正在退出并重开 Chrome 以应用语言…" : "正在更新 Chrome 语言设置…",
             "verify": "正在验证出口、系统 DNS 与网页连接…", "import_current": "正在载入当前静态 IP…",
             "import": "正在导入静态 IP…", "save": "正在保存…", "restore": "正在恢复配置…",
             "delete": "正在删除记录…", "start": "正在启动网络连接并验证出口…",
@@ -2598,6 +2824,7 @@ struct VerifiedExitKey: Equatable {
         }
         if linkState == "ready" && tunHealthy && !serviceError.isEmpty { serviceError = "" }
 
+        applyBrowserLanguageFields(reply)
         resolveExitLocation(for: ip)
     }
 
@@ -2711,6 +2938,7 @@ struct VerifiedExitKey: Equatable {
     private func loadExitLocation(for ip: String) {
         locationTask?.cancel()
         let requestID = UUID()
+        let capturedLangVersion = browserLanguageVersion
         locationRequestID = requestID
         exitLocation = nil
         loadingExitLocation = true
@@ -2719,11 +2947,15 @@ struct VerifiedExitKey: Equatable {
             let result = await backendReply(["op": "exit_location", "ip": ip])
             guard !Task.isCancelled, locationRequestID == requestID, exitIP == ip,
                   running, stateKnown, verifiedAt != nil else { return }
-            if result["ok"] as? Bool == true,
-               let value: ExitLocation = decode(result["location"]), value.ip == ip {
-                exitLocation = value
-                if value.status == "ok" {
-                    lastKnownExitLocation = value
+            if result["ok"] as? Bool == true {
+                if let value: ExitLocation = decode(result["location"]), value.ip == ip {
+                    exitLocation = value
+                    if value.status == "ok" {
+                        lastKnownExitLocation = value
+                    }
+                }
+                if !busy, browserLanguageVersion == capturedLangVersion {
+                    applyBrowserLanguageFields(result)
                 }
             }
             loadingExitLocation = false
@@ -2762,6 +2994,48 @@ struct VerifiedExitKey: Equatable {
         }
     }
 
+    /// 统一回填后端返回的 11 个 Chrome 语言与进程检测字段，供 status、verify、silent_verify 与 exit_location 共用。
+    /// - Parameter result: 后端返回的字典。
+    private func applyBrowserLanguageFields(_ result: [String: Any]) {
+        if let value = result["browser_language"] as? Bool, browserLanguage != value { browserLanguage = value }
+        if let value = result["browser_language_mode"] as? String, !value.isEmpty, browserLanguageMode != value {
+            browserLanguageMode = value
+        }
+        if let value = result["browser_language_target"] as? String, browserLanguageTarget != value {
+            browserLanguageTarget = value
+        }
+        if let value = result["browser_language_applied"] as? String, browserLanguageApplied != value {
+            browserLanguageApplied = value
+        }
+        if let value = result["browser_language_pending"] as? String, browserLanguagePending != value {
+            browserLanguagePending = value
+        }
+        if let value = result["browser_language_live"] as? String, browserLanguageLive != value {
+            browserLanguageLive = value
+        }
+        if let value = result["browser_language_drifted"] as? Bool, browserLanguageDrifted != value {
+            browserLanguageDrifted = value
+        }
+        if let value = result["browser_language_fallback"] as? Bool, browserLanguageFallback != value {
+            browserLanguageFallback = value
+        }
+        if let value = result["browser_language_country_code"] as? String, browserLanguageCountryCode != value {
+            browserLanguageCountryCode = value
+        }
+        if let value = result["chrome_installed"] as? Bool, chromeInstalled != value { chromeInstalled = value }
+        if let value = result["chrome_running"] as? Bool {
+            let effectiveRunning = value && ChromeLocaleOption.isChromeRunningLive
+            if chromeRunning != effectiveRunning {
+                chromeRunning = effectiveRunning
+            }
+        }
+
+        // 若后端刚登记 pending 的瞬间 Chrome 恰好已完成退出，立即补挂 700ms 静默落盘任务，防止错过退出通知。
+        if !browserLanguagePending.isEmpty && !chromeRunning && chromeFlushTask == nil {
+            scheduleChromeLanguageFlush()
+        }
+    }
+
     /// 应用后端返回的状态或局部结果，验证回复不能覆盖更新的线路版本。
     /// - Parameters:
     ///   - result: 后端操作返回的字段。
@@ -2797,7 +3071,7 @@ struct VerifiedExitKey: Equatable {
         if let value = result["route_exclude_path"] as? String, routeExcludePath != value { routeExcludePath = value }
         if let value = result["route_exclude_error"] as? String, routeExcludeError != value { routeExcludeError = value }
         if let value = result["route_exclude_pending"] as? Bool, routeExcludePending != value { routeExcludePending = value }
-        if let value = result["browser_language"] as? Bool { browserLanguage = value }
+        applyBrowserLanguageFields(result)
         if let value = result["timezone"] as? String { appliedTimezone = value }
         // 后端通过磁盘可执行文件查询服务，不能用子进程的 enabled 覆盖当前旧进程自身的签名状态。
         if let value = result["service_status"] as? String, ["enabled", "notRegistered"].contains(value) {
@@ -3893,7 +4167,7 @@ struct ContentView: View {
     @State private var nodeSelectorHovered = false
     @State private var nodePickerOpen = false
     @State private var nodeSelectorWidth: CGFloat = 420
-    @State private var languageTarget: Bool?
+    @State private var confirmingChromeRestart = false
     @State private var editingWhitelist = false
     @State private var editingRelayOnlyTargets = false
     @State private var editingRouteExclude = false
@@ -3998,7 +4272,7 @@ struct ContentView: View {
     private var presentingEditor: Bool {
         adding || editing != nil || addingSubscription || editingWhitelist || editingRelayOnlyTargets ||
         editingRouteExclude || confirming || restoring || migrating || targetSubscription != nil ||
-        subscriptionToDelete != nil || profileToDelete != nil || purging || languageTarget != nil || nodePickerOpen ||
+        subscriptionToDelete != nil || profileToDelete != nil || purging || confirmingChromeRestart || nodePickerOpen ||
         model.serviceUpdateWarning != nil
     }
 
@@ -5054,28 +5328,25 @@ struct ContentView: View {
                 Text("出口设置").font(.system(size: 17, weight: .semibold))
                 Text("出口路由与环境一致性").font(.system(size: 13)).foregroundStyle(Palette.text3)
             }
-            // 前两行分别设置出口与本机环境，后面集中显示分流规则。
+            // 五段式无空位布局：静态路由双列 -> 系统时区整行 -> 分流名单双列 -> 企业 VPN 整行 -> 末行 Chrome 语言整行。
             Grid(horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     settingRow("使用静态 IP",
                                detail: usingStatic ? (model.globalStatic ? "公网 TCP 默认经静态出口" : "国外 TCP 默认经静态出口，国内直连") : "已关闭，仅通过中转节点出口",
                                isOn: usingStatic, enabled: !locked && !(model.profiles.isEmpty && !usingStatic)) { setUsingStatic(!usingStatic) }
                         .help("关闭后仅通过中转节点连接；已连接时立即切换并验证，失败自动恢复。")
-                    settingRow("时区跟随出口",
-                               detail: model.appliedTimezone.isEmpty ? "系统时区与出口所在地保持一致" : "已设为 \(model.appliedTimezone)",
-                               isOn: model.syncTimezone, enabled: !locked) { model.setSyncTimezone(!model.syncTimezone) }
-                        .help("开启后连接期间把系统时区设为出口 IP 所在地时区（暂停“自动设置时区”），刷新网页即可生效（个别长时间未重启的 Chrome 需重启）；菜单栏时钟也会随之改变。关闭、停止连接或重启电脑后恢复原设置。")
-                }
-                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
-                GridRow {
                     settingRow("国内也走静态 IP",
                                detail: usingStatic ? "国内网站默认经静态出口，关闭则直连" : "需先开启「使用静态 IP」",
                                isOn: model.globalStatic, enabled: !locked && (usingStatic || model.globalStatic)) { model.setGlobalStatic(!model.globalStatic) }
                         .help("开启后国内公网 TCP 默认经静态 IP，仍保留直连和仅走中转规则。未命中直连的公网 UDP 会被拦截。")
-                    settingRow("Chrome 英文语言",
-                               detail: "浏览器界面与请求语言设为英文",
-                               isOn: model.browserLanguage, enabled: !model.busy) { languageTarget = !model.browserLanguage }
-                        .help("开启后 Chrome 网页语言（navigator.language、Accept-Language）与界面改为 en-US；关闭恢复原设置。切换时会退出并重开 Chrome，标签页自动恢复。")
+                }
+                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
+                GridRow {
+                    settingRow("时区跟随出口",
+                               detail: model.appliedTimezone.isEmpty ? "系统时区与出口所在地保持一致" : "已设为 \(model.appliedTimezone)",
+                               isOn: model.syncTimezone, enabled: !locked) { model.setSyncTimezone(!model.syncTimezone) }
+                        .gridCellColumns(2)
+                        .help("开启后连接期间把系统时区设为出口 IP 所在地时区（暂停“自动设置时区”），刷新网页即可生效（个别长时间未重启的 Chrome 需重启）；菜单栏时钟也会随之改变。关闭、停止连接或重启电脑后恢复原设置。")
                 }
                 Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
                 GridRow {
@@ -5120,15 +5391,237 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading).gridCellColumns(2)
                         .help("支持 VPN 网关完整域名、IPv4 地址和网段。仅指定的网关域名使用真实地址，其他域名仍按原配置解析。")
                 }
+                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
+                GridRow {
+                    chromeLanguageRow.gridCellColumns(2)
+                }
             }.background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.border))
-        }.alert(languageTarget == true ? "把 Chrome 语言改为英文？" : "恢复 Chrome 原来的语言？", isPresented: Binding(get: { languageTarget != nil }, set: { if !$0 { languageTarget = nil } })) {
-            Button("取消", role: .cancel) { languageTarget = nil }
+        }.alert(chromeRestartAlertTitle, isPresented: $confirmingChromeRestart) {
+            Button("稍后自己重启", role: .cancel) {}
             Button("退出并重开 Chrome") {
-                if let target = languageTarget { model.setBrowserLanguage(target) }
-                languageTarget = nil
+                model.setBrowserLanguage(enabled: model.browserLanguage, mode: model.browserLanguageMode, restartNow: true)
             }
-        } message: { Text("需要先退出 Chrome 才能修改语言，改完会重新打开并恢复标签页。未保存的网页表单内容可能丢失。") }
+        } message: {
+            Text("需要先正常退出 Chrome 才能写入语言设置，完成后将自动重新打开并恢复标签页。未保存的网页表单内容可能丢失。")
+        }
+    }
+
+    private struct ChromeRowPresentation {
+        var badgeText: String?
+        var badgeForeground: Color = Palette.text2
+        var badgeBackground: Color = Palette.chip
+        var detail: String
+        var actionTitle: String?
+    }
+
+    /// 按规格状态矩阵计算末行「Chrome 语言」的徽章、副标题与按需动作按钮。
+    private var chromeRowPresentation: ChromeRowPresentation {
+        if !model.chromeInstalled {
+            return ChromeRowPresentation(
+                detail: "未检测到 Google Chrome，安装并启动一次后可管理语言"
+            )
+        }
+
+        if !model.browserLanguage {
+            if model.browserLanguagePending == "restore" {
+                let liveName = ChromeLocaleOption.displayLabel(for: model.browserLanguageLive)
+                let text = liveName.isEmpty
+                    ? "下次关闭重开 Chrome 后恢复原设置"
+                    : "当前 Chrome 仍为 \(liveName)，下次关闭重开后恢复原设置"
+                return ChromeRowPresentation(
+                    badgeText: "待重启还原",
+                    badgeForeground: Palette.warning,
+                    badgeBackground: Palette.warningSoft,
+                    detail: text,
+                    actionTitle: "立即重开"
+                )
+            }
+
+            let liveFull = ChromeLocaleOption.displayLabel(for: model.browserLanguageLive, includeCode: true)
+            let text = liveFull.isEmpty
+                ? "浏览器界面与网页请求语言保持原设置"
+                : "未接管浏览器语言 · 当前 Chrome：\(liveFull)"
+            return ChromeRowPresentation(detail: text)
+        }
+
+        if !model.browserLanguagePending.isEmpty && model.browserLanguagePending != "restore" {
+            let pendingFull = ChromeLocaleOption.displayLabel(for: model.browserLanguagePending, includeCode: true)
+            let liveName = ChromeLocaleOption.displayLabel(for: model.browserLanguageLive)
+            let text = liveName.isEmpty
+                ? "下次关闭重开 Chrome 后自动切为 \(pendingFull)"
+                : "当前 Chrome 仍为 \(liveName)，下次关闭重开后自动切为 \(pendingFull)"
+            return ChromeRowPresentation(
+                badgeText: "待重启生效",
+                badgeForeground: Palette.warning,
+                badgeBackground: Palette.warningSoft,
+                detail: text,
+                actionTitle: "立即重开"
+            )
+        }
+
+        if model.browserLanguageDrifted {
+            let liveFull = ChromeLocaleOption.displayLabel(for: model.browserLanguageLive, includeCode: true)
+            let text = liveFull.isEmpty
+                ? "检测到 Chrome 当前语言已被外部修改，未自动覆盖"
+                : "检测到 Chrome 当前语言已变为 \(liveFull)，未自动覆盖"
+            return ChromeRowPresentation(
+                badgeText: "与目标不一致",
+                badgeForeground: Palette.accentText,
+                badgeBackground: Palette.accentSoft,
+                detail: text,
+                actionTitle: "重新同步"
+            )
+        }
+
+        if model.browserLanguageMode == ChromeLocaleOption.autoMode && model.browserLanguageTarget.isEmpty {
+            let currentHoldCode = !model.browserLanguageLive.isEmpty ? model.browserLanguageLive : model.browserLanguageApplied
+            if !model.browserLanguageApplied.isEmpty, !currentHoldCode.isEmpty {
+                let holdFull = ChromeLocaleOption.displayLabel(for: currentHoldCode, includeCode: true)
+                return ChromeRowPresentation(
+                    badgeText: "已同步",
+                    badgeForeground: Palette.success,
+                    badgeBackground: Palette.successSoft,
+                    detail: "跟随出口 IP · 待确认出口地点（当前保持 \(holdFull)）"
+                )
+            }
+
+            return ChromeRowPresentation(detail: "跟随出口 IP · 连接并确认出口地点后自动匹配")
+        }
+
+        let effectiveCode = model.browserLanguageTarget.isEmpty ? model.browserLanguageApplied : model.browserLanguageTarget
+        let targetFull = ChromeLocaleOption.displayLabel(for: effectiveCode, includeCode: true)
+        let regionName = ChromeLocaleOption.localizedRegionName(for: model.browserLanguageCountryCode)
+
+        if model.browserLanguageMode == ChromeLocaleOption.autoMode && model.browserLanguageFallback {
+            let regionText = regionName.isEmpty ? "当前地区" : regionName
+            return ChromeRowPresentation(
+                badgeText: "已同步",
+                badgeForeground: Palette.success,
+                badgeBackground: Palette.successSoft,
+                detail: "出口 IP 归属\(regionText) · 自动模式保守使用 English (US)"
+            )
+        }
+
+        if model.browserLanguageMode == ChromeLocaleOption.autoMode {
+            let regionText = regionName.isEmpty ? "已确认出口" : regionName
+            return ChromeRowPresentation(
+                badgeText: "已同步",
+                badgeForeground: Palette.success,
+                badgeBackground: Palette.successSoft,
+                detail: "跟随当前出口 IP（\(regionText)）· 界面与网页语言均为 \(targetFull)"
+            )
+        }
+
+        return ChromeRowPresentation(
+            badgeText: "已同步",
+            badgeForeground: Palette.success,
+            badgeBackground: Palette.successSoft,
+            detail: "固定指定语言 · 界面与网页语言均为 \(targetFull)"
+        )
+    }
+
+    /// 生成手动点击「立即重开 / 重新同步」时的二次确认弹窗标题。
+    private var chromeRestartAlertTitle: String {
+        if !model.browserLanguage || model.browserLanguagePending == "restore" {
+            return "立即重启 Chrome 并恢复原语言？"
+        }
+
+        let code = !model.browserLanguagePending.isEmpty
+            ? model.browserLanguagePending
+            : (!model.browserLanguageTarget.isEmpty ? model.browserLanguageTarget : model.browserLanguageApplied)
+        let label = ChromeLocaleOption.displayLabel(for: code)
+        if label.isEmpty {
+            return "立即退出并重开 Chrome？"
+        }
+
+        return "立即重启 Chrome 并切为 \(label)？"
+    }
+
+    /// 点击「立即重开」或「重新同步」：若此刻 Chrome 进程已不在运行则直接离线落盘（不拉起 Chrome，锁残留时显式提示），否则弹确认框。
+    private func triggerChromeImmediateSync() {
+        if !ChromeLocaleOption.isChromeRunningLive {
+            model.setBrowserLanguage(
+                enabled: model.browserLanguage,
+                mode: model.browserLanguageMode,
+                restartNow: false,
+                failOnStaleLock: true
+            )
+            return
+        }
+
+        confirmingChromeRestart = true
+    }
+
+    /// 构建「出口设置」末行独立整行的 Chrome 语言管理视图（主开关 + 语言模式下拉 + 按需重开/重同步动作）。
+    private var chromeLanguageRow: some View {
+        let presentation = chromeRowPresentation
+        let controlsLocked = !model.chromeInstalled || model.busy
+
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 7) {
+                    Text("Chrome 语言").font(.system(size: 13, weight: .semibold))
+                    if let badge = presentation.badgeText {
+                        Text(badge)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(presentation.badgeForeground)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 1.5)
+                            .background(presentation.badgeBackground, in: Capsule())
+                    }
+                }
+                Text(presentation.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.text2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 10) {
+                if let actionTitle = presentation.actionTitle {
+                    Button(actionTitle) { triggerChromeImmediateSync() }
+                        .controlSize(.small)
+                        .disabled(model.busy)
+                }
+                Picker("Chrome 语言模式", selection: Binding(
+                    get: { model.browserLanguageMode },
+                    set: { next in
+                        guard next != model.browserLanguageMode else { return }
+                        model.setBrowserLanguage(enabled: true, mode: next, restartNow: false)
+                    }
+                )) {
+                    Text("跟随出口IP").tag(ChromeLocaleOption.autoMode)
+                    Divider()
+                    ForEach(ChromeLocaleOption.all) { option in
+                        Text(option.label).tag(option.code)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .frame(width: 172)
+                .disabled(!model.browserLanguage || controlsLocked)
+
+                Toggle("Chrome 语言", isOn: Binding(
+                    get: { model.browserLanguage },
+                    set: { next in
+                        guard next != model.browserLanguage else { return }
+                        model.setBrowserLanguage(enabled: next, mode: model.browserLanguageMode, restartNow: false)
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(Palette.accent)
+                .disabled(controlsLocked)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(model.chromeInstalled ? 1 : 0.55)
+        .help("支持跟随当前实测出口 IP 自动匹配国家/地区语言或手动固定语言，同步修改 Chrome 界面语言（AppleLanguages）与网页请求语言（navigator.language、Accept-Language）。Chrome 运行中默认在下次关闭重开时自动生效，也可按需点击立即重开；关闭开关即可恢复最初设置。")
     }
 
     private var routeWarning: Bool {

@@ -1,6 +1,7 @@
 """静态出口管理器独立后端：配置、订阅与事务；特权操作只交给专用服务。"""
 import base64
 import binascii
+import contextlib
 import copy
 import concurrent.futures
 import csv
@@ -13,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import plistlib
 import re
 import secrets
 import shutil
@@ -401,12 +403,15 @@ def cached_exit_location(entry, address, timestamp):
     return result
 
 
-def exit_location(value):
-    address = public_location_ip(value)
+def _query_exit_location(address):
+    """在独立地理缓存锁下读取或刷新公网 IP 归属地，不占用连接操作锁。
+
+    :param address: 已校验的公网 IP 字符串。
+    :return: 归属地字典。
+    """
     timestamp = time.time()
     entries = read_exit_locations()
     cached = cached_exit_location(entries.get(address), address, timestamp)
-    # 地理查询不能占用连接操作锁；重复请求也不排队等待网络。
     try:
         DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor = os.open(DATA / 'exit-location.lock', os.O_CREAT | os.O_RDWR, 0o600)
@@ -414,7 +419,7 @@ def exit_location(value):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return {'location': cached}
+                return cached
             entries = read_exit_locations()
             entry = entries.get(address, {})
             cached = cached_exit_location(entry, address, timestamp)
@@ -422,7 +427,7 @@ def exit_location(value):
             recent_failure = (type(attempted) in (int, float) and
                               0 <= timestamp - attempted < EXIT_LOCATION_RETRY_SECONDS)
             if cached['status'] == 'ok' or recent_failure:
-                return {'location': cached}
+                return cached
             try:
                 cached = fetch_exit_location(address)
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
@@ -447,9 +452,38 @@ def exit_location(value):
                 put_json(DATA / EXIT_LOCATION_CACHE_FILE, {'version': EXIT_LOCATION_CACHE_VERSION, 'entries': cleaned})
             except OSError:
                 pass
-            return {'location': cached}
+            return cached
     except OSError:
-        return {'location': cached}
+        return cached
+
+
+def exit_location(value):
+    """查询公网出口 IP 归属地；若命中当前活动出口且开启了自动跟随语言，顺带完成非阻塞语言对齐。
+
+    :param value: 待查询的公网 IP。
+    :return: 包含 location 及可选最新 browser_language_* 摘要的字典。
+    """
+    address = public_location_ip(value)
+    cached = _query_exit_location(address)
+    reply = {'location': cached}
+
+    # 释放 exit-location.lock 后再有界尝试 operation.lock，避免反向锁嵌套死锁。
+    if cached.get('status') in ('ok', 'stale') and cached.get('country_code'):
+        with _bounded_exclusive_lock(LIBRARY / 'operation.lock', timeout_seconds=1.0) as acquired:
+            if acquired:
+                preferences = settings()
+                if (preferences.get('last_verified_ip') == address
+                        and preferences.get('browser_language')
+                        and normalized_browser_language_mode(preferences) == 'auto'
+                        and service_status().get('running')):
+                    _reconcile_auto_language_in_preferences(
+                        preferences,
+                        address,
+                        country_code=cached['country_code'],
+                    )
+                    reply.update(browser_language_summary(preferences, running=True))
+
+    return reply
 
 
 EXIT_TIMEZONE_FILE = 'exit-timezones.json'
@@ -549,28 +583,115 @@ def set_sync_timezone(enabled, address=''):
 
 
 CHROME_ROOT = Path.home() / 'Library/Application Support/Google/Chrome'
+CHROME_APP_RESOURCES = Path('/Applications/Google Chrome.app/Contents/Resources')
+CHROME_PREFS_PLIST = Path.home() / 'Library/Preferences/com.google.Chrome.plist'
+DEFAULT_CHROME_PREFS_PLIST = CHROME_PREFS_PLIST
+GLOBAL_PREFS_PLIST = Path.home() / 'Library/Preferences/.GlobalPreferences.plist'
 CHROME_PROCESS = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-CHROME_LANGUAGES = 'en-US,en'
 CHROME_LANGUAGE_BACKUP = 'chrome-language-backup.json'
+CHROME_LANGUAGE_LOCK = 'chrome-language.lock'
+_RECENT_CHROME_APPLE_WRITE = None
+
+CHROME_LOCALE_SPECS = {
+    'en-US': {'label': 'English (US)', 'apple': 'en-US', 'prefs': 'en-US,en', 'lproj': 'en'},
+    'en-GB': {'label': 'English (UK)', 'apple': 'en-GB', 'prefs': 'en-GB,en', 'lproj': 'en_GB'},
+    'ja-JP': {'label': '日本語', 'apple': 'ja-JP', 'prefs': 'ja-JP,ja', 'lproj': 'ja'},
+    'ko-KR': {'label': '한국어', 'apple': 'ko-KR', 'prefs': 'ko-KR,ko', 'lproj': 'ko'},
+    'zh-TW': {'label': '繁體中文 (台灣)', 'apple': 'zh-TW', 'prefs': 'zh-TW,zh', 'lproj': 'zh_TW'},
+    'zh-HK': {'label': '繁體中文 (香港)', 'apple': 'zh-HK', 'prefs': 'zh-HK,zh-TW,zh,en', 'lproj': 'zh_TW'},
+    'zh-CN': {'label': '简体中文', 'apple': 'zh-CN', 'prefs': 'zh-CN,zh', 'lproj': 'zh_CN'},
+    'de-DE': {'label': 'Deutsch', 'apple': 'de-DE', 'prefs': 'de-DE,de', 'lproj': 'de'},
+    'fr-FR': {'label': 'Français', 'apple': 'fr-FR', 'prefs': 'fr-FR,fr', 'lproj': 'fr'},
+    'es-ES': {'label': 'Español', 'apple': 'es-ES', 'prefs': 'es-ES,es', 'lproj': 'es'},
+    'es-419': {'label': 'Español (Latinoamérica)', 'apple': 'es-419', 'prefs': 'es-419,es', 'lproj': 'es_419'},
+    'pt-BR': {'label': 'Português (Brasil)', 'apple': 'pt-BR', 'prefs': 'pt-BR,pt', 'lproj': 'pt_BR'},
+    'pt-PT': {'label': 'Português (Portugal)', 'apple': 'pt-PT', 'prefs': 'pt-PT,pt', 'lproj': 'pt_PT'},
+    'it-IT': {'label': 'Italiano', 'apple': 'it-IT', 'prefs': 'it-IT,it', 'lproj': 'it'},
+    'nl-NL': {'label': 'Nederlands', 'apple': 'nl-NL', 'prefs': 'nl-NL,nl', 'lproj': 'nl'},
+    'ru-RU': {'label': 'Русский', 'apple': 'ru-RU', 'prefs': 'ru-RU,ru', 'lproj': 'ru'},
+    'th-TH': {'label': 'ไทย', 'apple': 'th-TH', 'prefs': 'th-TH,th', 'lproj': 'th'},
+    'vi-VN': {'label': 'Tiếng Việt', 'apple': 'vi-VN', 'prefs': 'vi-VN,vi', 'lproj': 'vi'},
+    'id-ID': {'label': 'Bahasa Indonesia', 'apple': 'id-ID', 'prefs': 'id-ID,id', 'lproj': 'id'},
+    'tr-TR': {'label': 'Türkçe', 'apple': 'tr-TR', 'prefs': 'tr-TR,tr', 'lproj': 'tr'},
+}
+
+COUNTRY_CHROME_LOCALE_MAP = {
+    'US': 'en-US', 'CA': 'en-US', 'PH': 'en-US', 'IN': 'en-US',
+    'GB': 'en-GB', 'IE': 'en-GB', 'AU': 'en-GB', 'NZ': 'en-GB', 'SG': 'en-GB', 'MY': 'en-GB',
+    'JP': 'ja-JP', 'KR': 'ko-KR', 'TW': 'zh-TW', 'HK': 'zh-HK', 'MO': 'zh-HK', 'CN': 'zh-CN',
+    'TH': 'th-TH', 'VN': 'vi-VN', 'ID': 'id-ID',
+    'DE': 'de-DE', 'AT': 'de-DE', 'CH': 'de-DE',
+    'FR': 'fr-FR', 'BE': 'fr-FR', 'LU': 'fr-FR',
+    'NL': 'nl-NL', 'IT': 'it-IT', 'ES': 'es-ES',
+    'MX': 'es-419', 'AR': 'es-419', 'CL': 'es-419', 'CO': 'es-419', 'PE': 'es-419',
+    'BR': 'pt-BR', 'PT': 'pt-PT', 'RU': 'ru-RU', 'TR': 'tr-TR',
+}
+
+SINGLE_REGION_CHROME_LOCALES = {
+    'ja': 'ja-JP', 'ko': 'ko-KR', 'de': 'de-DE', 'fr': 'fr-FR', 'it': 'it-IT',
+    'nl': 'nl-NL', 'ru': 'ru-RU', 'th': 'th-TH', 'vi': 'vi-VN', 'id': 'id-ID', 'tr': 'tr-TR',
+}
+
+
+def resolve_country_chrome_locale(country_code):
+    """将两位大写国家代码映射为内置 Chrome 语言代码与保守回退标记。
+
+    :param country_code: 归属地接口返回的两位 ISO 国家代码。
+    :return: (目标语言码, 是否触发了 RTL/未收录国家 en-US 回退)；无有效国家码时返回 ('', False)。
+    """
+    if not isinstance(country_code, str) or not re.fullmatch(r'[A-Z]{2}', country_code):
+        return '', False
+
+    mapped = COUNTRY_CHROME_LOCALE_MAP.get(country_code)
+    if mapped:
+        return mapped, False
+
+    # RTL 语种及未收录小语种在自动模式下回退 en-US，避免浏览器界面镜像翻转或不可读。
+    return 'en-US', True
+
+
+def chrome_installed():
+    """判断本机是否存在 Google Chrome 应用包或用户配置目录。
+
+    :return: 已安装或已初始化配置目录时为真。
+    """
+    return CHROME_ROOT.is_dir() or CHROME_APP_RESOURCES.is_dir()
 
 
 def chrome_pids():
-    """正在运行的 Chrome 主进程（不含 Helper 子进程）。"""
+    """查询正在运行的 Chrome 主进程 PID 列表（不含 Helper 子进程）。
+
+    :return: 进程 PID 整数列表。
+    """
     found = subprocess.run(['/usr/bin/pgrep', '-x', 'Google Chrome'], capture_output=True, text=True)
     return [int(pid) for pid in found.stdout.split()]
 
 
+def chrome_offline_ready():
+    """检查 Chrome 是否已完全退出且释放 SingletonLock。
+
+    :return: 无主进程且不存在 SingletonLock（含崩溃残留悬空软链）时为真。
+    """
+    # SingletonLock 是指向 hostname-pid 的符号链接，进程异常退出后 Path.exists() 为假但软链仍在，需用 lexists 拦截。
+    return not chrome_pids() and not os.path.lexists(CHROME_ROOT / 'SingletonLock')
+
+
 def quit_chrome():
-    """正常退出 Chrome 并等待退出，让它先保存会话与偏好；返回退出前是否在运行。"""
+    """正常退出 Chrome 并等待进程结束，让其先刷盘保存会话与偏好。
+
+    :return: 调用前 Chrome 是否正在运行。
+    """
     pids = chrome_pids()
     if not pids:
         return False
+
     subprocess.run(['/usr/bin/osascript', '-e', 'quit app id "com.google.Chrome"'], capture_output=True, timeout=20)
     deadline = time.monotonic() + 20
     while chrome_pids() and time.monotonic() < deadline:
         time.sleep(0.3)
+
     if chrome_pids():
-        # 未授权自动化时 AppleScript 退出无效；SIGTERM 同样让 Chrome 正常关闭并保存会话。
+        # 未授权自动化时 AppleScript 退出无效；SIGTERM 同样触发 Chrome 正常关闭并刷盘。
         for pid in chrome_pids():
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -579,81 +700,923 @@ def quit_chrome():
         deadline = time.monotonic() + 20
         while chrome_pids() and time.monotonic() < deadline:
             time.sleep(0.3)
+
     if chrome_pids():
         raise RuntimeError('Chrome 未能退出，请手动按 ⌘Q 退出后重试。')
+
     return True
 
 
 def chrome_profiles():
+    """列出所有需同步语言的 Chrome Profile Preferences 文件路径（排除 System Profile）。
+
+    :return: 按路径排序的 Preferences Path 列表。
+    """
     return [path for path in sorted(CHROME_ROOT.glob('*/Preferences')) if path.parent.name != 'System Profile']
 
 
-def apply_chrome_language(enabled):
-    """修改各 Chrome 配置的网页语言（决定 navigator.language 与 Accept-Language）和界面语言。
+def _extract_apple_languages(payload):
+    """从已解析的 plist 对象中提取非空 AppleLanguages 字符串列表。
 
-    登录并同步的配置另有账号级 account_values.intl，优先于本地值，需一并修改（会同步到同一账号的其他设备）。
-    开启前把原值备份到本应用数据目录；关闭时按备份逐项还原。调用前 Chrome 必须已退出，否则会被它覆盖。"""
+    :param payload: plistlib.loads 解析返回的对象。
+    :return: 非空语言字符串列表；无该键或格式无效时返回 None。
+    """
+    if not isinstance(payload, dict):
+        return None
+
+    values = payload.get('AppleLanguages')
+    if not isinstance(values, list):
+        return None
+
+    cleaned = [item.strip() for item in values if isinstance(item, str) and item.strip()]
+    return cleaned or None
+
+
+def _read_file_bytes_or_none(path):
+    """读取文件原始字节；文件不存在或不可读时返回 None。
+
+    :param path: 目标文件路径。
+    :return: 文件字节内容或 None。
+    """
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _read_plist_languages(path):
+    """只读解析本地 plist 中的 AppleLanguages 字符串列表，不派生 defaults 子进程。
+
+    :param path: 目标 plist 文件路径。
+    :return: 非空语言字符串列表；文件不存在、无该键或格式无效时返回 None。
+    """
+    raw = _read_file_bytes_or_none(path)
+    if not raw:
+        return None
+
+    try:
+        payload = plistlib.loads(raw)
+    except (ValueError, plistlib.InvalidFileException):
+        return None
+
+    return _extract_apple_languages(payload)
+
+
+def _read_chrome_apple_languages():
+    """读取 com.google.Chrome 域当前生效的 AppleLanguages，兼容 cfprefsd 延迟刷盘。
+
+    :return: 非空语言字符串列表；未单独配置时返回 None。
+    """
+    cached = _RECENT_CHROME_APPLE_WRITE
+    if cached is not None:
+        cached_path, cached_disk_bytes, cached_values = cached
+        if cached_path == CHROME_PREFS_PLIST and _read_file_bytes_or_none(CHROME_PREFS_PLIST) == cached_disk_bytes:
+            return list(cached_values) if cached_values else None
+
+    # 真实运行路径经 defaults export 读取 cfprefsd 内存态，避免刚写入或系统设置刚改动时读到磁盘旧 plist。
+    if CHROME_PREFS_PLIST == DEFAULT_CHROME_PREFS_PLIST:
+        try:
+            exported = subprocess.run(
+                ['/usr/bin/defaults', 'export', 'com.google.Chrome', '-'],
+                capture_output=True,
+                timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            exported = None
+
+        if exported is not None and exported.returncode == 0 and exported.stdout:
+            raw_out = exported.stdout.encode('utf-8') if isinstance(exported.stdout, str) else exported.stdout
+            try:
+                return _extract_apple_languages(plistlib.loads(raw_out))
+            except (ValueError, plistlib.InvalidFileException):
+                pass
+
+    return _read_plist_languages(CHROME_PREFS_PLIST)
+
+
+def _write_chrome_apple_languages(values):
+    """通过 defaults 写入或清除 com.google.Chrome 域的 AppleLanguages，并记录同进程缓存快照。
+
+    :param values: 非空语言字符串列表时写入该数组；为空或 None 时删除该域下的 AppleLanguages 键。
+    """
+    global _RECENT_CHROME_APPLE_WRITE
+    cleaned = [item for item in (values or []) if isinstance(item, str) and item]
+    if cleaned:
+        result = subprocess.run(
+            ['/usr/bin/defaults', 'write', 'com.google.Chrome', 'AppleLanguages', '-array', *cleaned],
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError('写入 Chrome 界面语言失败。')
+        _RECENT_CHROME_APPLE_WRITE = (
+            CHROME_PREFS_PLIST,
+            _read_file_bytes_or_none(CHROME_PREFS_PLIST),
+            cleaned,
+        )
+        return
+
+    subprocess.run(['/usr/bin/defaults', 'delete', 'com.google.Chrome', 'AppleLanguages'], capture_output=True)
+    _RECENT_CHROME_APPLE_WRITE = (CHROME_PREFS_PLIST, _read_file_bytes_or_none(CHROME_PREFS_PLIST), None)
+
+
+def _expected_chrome_ui_locale(expected):
+    """计算目标语言在当前 Chrome 应用包资源下应写入的 AppleLanguages 语言码。
+
+    :param expected: CHROME_LOCALE_SPECS 中的目标语言代码。
+    :return: 应用包缺失对应 .lproj 时回退 'en-US'，否则返回目标语言自身的 apple 代码。
+    """
+    spec = CHROME_LOCALE_SPECS.get(expected)
+    if not spec:
+        return expected
+
+    if CHROME_APP_RESOURCES.is_dir() and not (CHROME_APP_RESOURCES / (spec['lproj'] + '.lproj')).is_dir():
+        return 'en-US'
+
+    return spec['apple']
+
+
+def _load_or_init_chrome_backup(backup_path, capture_if_new):
+    """读取并升级 v1/v2 语言备份，或在首次接管前采集原始 AppleLanguages 快照。
+
+    :param backup_path: 备份 JSON 路径。
+    :param capture_if_new: 备份不存在时是否初始化新备份字典。
+    :return: 规范化后的 v2 备份字典；不存在且无需初始化时返回 None。
+    """
+    if backup_path.exists():
+        raw = read_json(backup_path, {})
+        if not isinstance(raw, dict):
+            raw = {}
+
+        if raw.get('version') == 2 and isinstance(raw.get('profiles'), dict):
+            apple = raw.get('apple_languages')
+            if not isinstance(apple, dict):
+                apple = {'present': False, 'values': []}
+            return {'version': 2, 'apple_languages': apple, 'profiles': raw['profiles']}
+
+        # 旧版 v1 备份顶层直接存各 Profile，且当时已将 AppleLanguages 改写为 en-US，不能把当前 plist 误采为用户原值。
+        upgraded = {}
+        for key, saved in raw.items():
+            if not isinstance(saved, dict):
+                continue
+            if 'intl' not in saved and 'account_intl' not in saved:
+                saved = {'intl': saved}
+            upgraded[key] = saved
+        return {'version': 2, 'apple_languages': {'present': False, 'values': []}, 'profiles': upgraded}
+
+    if not capture_if_new:
+        return None
+
+    original_apple = _read_chrome_apple_languages()
+    apple_record = (
+        {'present': True, 'values': original_apple}
+        if original_apple
+        else {'present': False, 'values': []}
+    )
+    return {'version': 2, 'apple_languages': apple_record, 'profiles': {}}
+
+
+def _atomic_write_chrome_preferences(path, preferences, mode):
+    """在原目录通过临时文件 + fsync + os.replace 原子替换 Chrome Preferences。
+
+    :param path: 目标 Preferences 文件路径。
+    :param preferences: 待序列化的完整字典。
+    :param mode: 需保留的原文件权限位。
+    """
+    content = json.dumps(preferences, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    fd, tmp_name = tempfile.mkstemp(prefix='.Preferences.tmp.', dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def apply_chrome_language_target(target):
+    """在离线前提下一次性原子同写各 Chrome Profile 语言与 macOS AppleLanguages，或按首次备份还原。
+
+    :param target: CHROME_LOCALE_SPECS 中的语言码，或 'restore'。
+    """
+    if target != 'restore' and target not in CHROME_LOCALE_SPECS:
+        raise ValueError('不支持的 Chrome 语言代码。')
+
     backup_path = DATA / CHROME_LANGUAGE_BACKUP
-    backup = read_json(backup_path, {})
-    backup = backup if isinstance(backup, dict) else {}
     names = ('selected_languages', 'accept_languages')
+
+    if target == 'restore':
+        backup = _load_or_init_chrome_backup(backup_path, capture_if_new=False)
+        if not isinstance(backup, dict):
+            return
+
+        saved_profiles = backup.get('profiles', {})
+        for path in chrome_profiles():
+            saved = saved_profiles.get(path.parent.name)
+            if not isinstance(saved, dict):
+                continue
+            try:
+                preferences = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(preferences, dict):
+                continue
+
+            account = preferences.get('account_values')
+            scopes = {'intl': preferences.setdefault('intl', {})}
+            if isinstance(account, dict) and isinstance(account.get('intl'), dict):
+                scopes['account_intl'] = account['intl']
+
+            for scope, intl in scopes.items():
+                if scope in saved and isinstance(saved[scope], dict):
+                    for name in names:
+                        intl.pop(name, None)
+                    intl.update(saved[scope])
+
+            mode = path.stat().st_mode & 0o777
+            _atomic_write_chrome_preferences(path, preferences, mode)
+
+        apple = backup.get('apple_languages') or {}
+        _write_chrome_apple_languages(apple.get('values') if apple.get('present') else None)
+        backup_path.unlink(missing_ok=True)
+        return
+
+    spec = CHROME_LOCALE_SPECS[target]
+    backup = _load_or_init_chrome_backup(backup_path, capture_if_new=True)
+    put_json(backup_path, backup)
+    saved_profiles = backup['profiles']
+
     for path in chrome_profiles():
         try:
             preferences = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
+        if not isinstance(preferences, dict):
+            continue
+
         key = path.parent.name
         account = preferences.get('account_values')
         scopes = {'intl': preferences.setdefault('intl', {})}
         if isinstance(account, dict) and isinstance(account.get('intl'), dict):
             scopes['account_intl'] = account['intl']
-        saved = backup.get(key)
-        # 兼容旧版备份：只记录了本地 intl 字段。
-        if isinstance(saved, dict) and 'intl' not in saved and 'account_intl' not in saved:
-            saved = {'intl': saved}
-        if enabled:
-            saved = saved if isinstance(saved, dict) else {}
-            for scope, intl in scopes.items():
-                saved.setdefault(scope, {name: intl[name] for name in names if name in intl})
-            backup[key] = saved
+
+        # 仅在首次触碰某 Profile 或旧备份缺失对应作用域时记录原始快照，连续切换多国语言不覆盖首次备份。
+        profile_backup = saved_profiles.get(key)
+        if not isinstance(profile_backup, dict):
+            profile_backup = {}
+        changed_backup = key not in saved_profiles
+        for scope, intl in scopes.items():
+            if scope not in profile_backup:
+                profile_backup[scope] = {name: intl[name] for name in names if name in intl}
+                changed_backup = True
+        if changed_backup:
+            saved_profiles[key] = profile_backup
             put_json(backup_path, backup)
-            for intl in scopes.values():
-                intl['selected_languages'] = CHROME_LANGUAGES
-                intl.pop('accept_languages', None)
-        elif isinstance(saved, dict):
-            for scope, intl in scopes.items():
-                if scope in saved:
-                    for name in names:
-                        intl.pop(name, None)
-                    intl.update(saved[scope])
-        else:
-            continue
-        # 保留 Chrome 原文件权限，原子替换避免写坏配置。
+
+        for intl in scopes.values():
+            intl['selected_languages'] = spec['prefs']
+            intl['accept_languages'] = spec['prefs']
+
         mode = path.stat().st_mode & 0o777
-        write(path, json.dumps(preferences, ensure_ascii=False, separators=(',', ':')))
-        os.chmod(path, mode)
-    if enabled:
-        subprocess.run(['/usr/bin/defaults', 'write', 'com.google.Chrome', 'AppleLanguages', '-array', 'en-US'], capture_output=True)
-    else:
-        subprocess.run(['/usr/bin/defaults', 'delete', 'com.google.Chrome', 'AppleLanguages'], capture_output=True)
-        backup_path.unlink(missing_ok=True)
+        _atomic_write_chrome_preferences(path, preferences, mode)
+
+    _write_chrome_apple_languages([_expected_chrome_ui_locale(target)])
 
 
-def set_browser_language(enabled):
-    """浏览器语言跟随出口：开启时 Chrome 网页与界面语言改为 en-US，关闭时还原；Chrome 运行中会先退出、改完再恢复会话重开。"""
-    preferences = settings()
-    if not enabled and not preferences.get('browser_language') and not (DATA / CHROME_LANGUAGE_BACKUP).exists():
-        return {**status(), 'message': 'Chrome 语言已是原设置。'}
-    if not CHROME_ROOT.is_dir():
-        raise RuntimeError('未找到 Google Chrome 的配置目录。')
-    was_running = quit_chrome()
-    apply_chrome_language(enabled)
-    preferences['browser_language'] = bool(enabled)
+def _normalize_chrome_locale_tag(raw_value):
+    """提取首个语言标签并归一化为标准比较形式（保留裸 en/es 以供默认主地区折叠判定）。
+
+    :param raw_value: AppleLanguages 首项或逗号分隔的 selected_languages 字符串。
+    :return: 归一化后的语言码（如 'en-US'、'zh-CN'、'en'）；空输入返回 ''。
+    """
+    if not isinstance(raw_value, str):
+        return ''
+
+    token = raw_value.split(',')[0].split(';')[0].strip().replace('_', '-').lower()
+    if not token:
+        return ''
+
+    if token in SINGLE_REGION_CHROME_LOCALES:
+        return SINGLE_REGION_CHROME_LOCALES[token]
+
+    base = token.split('-')[0]
+    if base in SINGLE_REGION_CHROME_LOCALES:
+        return SINGLE_REGION_CHROME_LOCALES[base]
+
+    if token.startswith('zh-hans') or token in ('zh-cn', 'zh-sg', 'zh'):
+        return 'zh-CN'
+
+    if token.startswith('zh-hant-hk') or token.startswith('zh-hant-mo') or token in ('zh-hk', 'zh-mo'):
+        return 'zh-HK'
+
+    if token.startswith('zh-hant') or token == 'zh-tw':
+        return 'zh-TW'
+
+    if token == 'pt-br':
+        return 'pt-BR'
+
+    if token in ('pt-pt', 'pt'):
+        return 'pt-PT'
+
+    if token in ('es-419', 'es-mx', 'es-ar', 'es-cl', 'es-co', 'es-pe'):
+        return 'es-419'
+
+    if token == 'es-es':
+        return 'es-ES'
+
+    if token == 'es':
+        return 'es'
+
+    if token == 'en-us':
+        return 'en-US'
+
+    if token in ('en-gb', 'en-au', 'en-nz', 'en-ie', 'en-sg'):
+        return 'en-GB'
+
+    if token == 'en':
+        return 'en'
+
+    for code in CHROME_LOCALE_SPECS:
+        if code.lower() == token:
+            return code
+
+    return token
+
+
+def _profile_primary_web_locale(payload):
+    """从单个 Chrome Profile Preferences 字典中读取当前生效的网页首选语言字符串。
+
+    :param payload: 已解析的 Preferences JSON 对象。
+    :return: 非空白语言字符串；不存在时返回 ''。
+    """
+    if not isinstance(payload, dict):
+        return ''
+
+    account_intl = ((payload.get('account_values') or {}).get('intl')
+                    if isinstance(payload.get('account_values'), dict) else None)
+    intl = payload.get('intl') if isinstance(payload.get('intl'), dict) else {}
+    for source in (account_intl, intl):
+        if not isinstance(source, dict):
+            continue
+        for key in ('selected_languages', 'accept_languages'):
+            raw = source.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw
+
+    return ''
+
+
+def _detected_primary_web_locale():
+    """只读读取主 Profile（优先 Default）当前生效的首选网页语言首项。
+
+    :return: 原始首项语言字符串；无可读配置时返回 ''。
+    """
+    candidates = []
+    default_pref = CHROME_ROOT / 'Default/Preferences'
+    if default_pref.is_file():
+        candidates.append(default_pref)
+    for path in chrome_profiles():
+        if path != default_pref:
+            candidates.append(path)
+
+    for path in candidates:
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+
+        raw = _profile_primary_web_locale(payload)
+        if raw:
+            return raw
+
+    return ''
+
+
+def _chrome_locale_matches_expected(expected, ui_norm, web_norm, has_profiles):
+    """判断检测到的 UI 语言与网页语言是否与已应用目标语言等价（兼容默认主地区折叠与 .lproj 回退）。
+
+    :param expected: 已应用的目标语言代码（如 'en-US'、'ja-JP'）。
+    :param ui_norm: 归一化后的 AppleLanguages 首项。
+    :param web_norm: 归一化后的 Preferences 首项。
+    :param has_profiles: 本机是否存在可读 Chrome Profile。
+    :return: 等价未偏移时为真。
+    """
+    default_folded = {'en-US': ('en-US', 'en'), 'es-ES': ('es-ES', 'es')}
+    expected_ui = _expected_chrome_ui_locale(expected)
+    accepted_ui = set(default_folded.get(expected, (expected,))) | set(default_folded.get(expected_ui, (expected_ui,)))
+    accepted_web = default_folded.get(expected, (expected,))
+
+    ui_ok = (not ui_norm) or (ui_norm in accepted_ui)
+    if not has_profiles:
+        return ui_ok
+
+    web_ok = (web_norm in accepted_web) if web_norm else (bool(ui_norm) and ui_ok)
+    return ui_ok and web_ok
+
+
+def _concrete_chrome_locale(norm_tag, ui_hint=''):
+    """将可能被折叠的裸 en/es 还原为具体地区代码，供界面展示当前 Chrome 语言。
+
+    :param norm_tag: 归一化后的语言标签。
+    :param ui_hint: 可选的归一化 UI 语言标签，用于区分 en-US/en-GB 与 es-ES/es-419。
+    :return: 具体语言代码；输入为空时返回 ''。
+    """
+    if norm_tag == 'en':
+        return ui_hint if ui_hint in ('en-US', 'en-GB') else 'en-US'
+
+    if norm_tag == 'es':
+        return ui_hint if ui_hint in ('es-ES', 'es-419') else 'es-ES'
+
+    return norm_tag
+
+
+def _resolve_live_chrome_locale(ui_norm, web_norm, expected, profiles_exist):
+    """综合 UI 与网页首选语言计算当前 Chrome 展示语言；仅 UI 发生外部偏移时优先展示偏移后的 UI 语言。
+
+    :param ui_norm: 归一化后的 AppleLanguages 首项。
+    :param web_norm: 归一化后的 Preferences 首项。
+    :param expected: 已应用的目标语言代码。
+    :param profiles_exist: 是否存在可读 Chrome Profile。
+    :return: 当前实际语言代码。
+    """
+    if expected in CHROME_LOCALE_SPECS and ui_norm:
+        ui_matches = _chrome_locale_matches_expected(expected, ui_norm, '', False)
+        web_matches = (not profiles_exist) or (
+            bool(web_norm) and _chrome_locale_matches_expected(expected, '', web_norm, True)
+        )
+        if not ui_matches and web_matches:
+            return _concrete_chrome_locale(ui_norm)
+
+    if web_norm:
+        return _concrete_chrome_locale(web_norm, ui_norm)
+
+    return _concrete_chrome_locale(ui_norm)
+
+
+def inspect_chrome_language(preferences):
+    """只读检测本机 Chrome 安装/运行态、当前实际生效语言及是否相对已应用目标发生外部偏移。
+
+    :param preferences: 当前 settings.json 字典。
+    :return: 包含 chrome_installed、chrome_running、browser_language_live、browser_language_drifted 的字典。
+    """
+    installed = chrome_installed()
+    running = bool(chrome_pids())
+    ui_list = _read_chrome_apple_languages() or _read_plist_languages(GLOBAL_PREFS_PLIST) or []
+    ui_norm = _normalize_chrome_locale_tag(ui_list[0]) if ui_list else ''
+    profiles_exist = bool(chrome_profiles())
+    web_norm = _normalize_chrome_locale_tag(_detected_primary_web_locale()) if profiles_exist else ''
+
+    enabled = bool(preferences.get('browser_language'))
+    pending = str(preferences.get('browser_language_pending') or '')
+    applied = str(preferences.get('browser_language_applied') or '')
+    live = _resolve_live_chrome_locale(ui_norm, web_norm, applied if (enabled and not pending) else '', profiles_exist)
+
+    drifted = False
+    if installed and enabled and not pending and applied in CHROME_LOCALE_SPECS:
+        drifted = not _chrome_locale_matches_expected(applied, ui_norm, web_norm, profiles_exist)
+
+    return {
+        'chrome_installed': installed,
+        'chrome_running': running,
+        'browser_language_live': live,
+        'browser_language_drifted': drifted,
+    }
+
+
+@contextlib.contextmanager
+def _bounded_exclusive_lock(path, timeout_seconds):
+    """在指定超时内轮询获取文件排他锁，超时返回 False 而不抛异常。
+
+    :param path: 锁文件 Path。
+    :param timeout_seconds: 最长等待秒数。
+    :return: 生成布尔值表示是否成功持锁。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    handle = os.fdopen(descriptor, 'a')
+    acquired = False
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    try:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+@contextlib.contextmanager
+def _chrome_language_lock():
+    """串行化 Chrome 语言备份与 Preferences 读写的专用本地排他锁。"""
+    DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(DATA / CHROME_LANGUAGE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(descriptor, 'a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def normalized_browser_language_mode(preferences):
+    """读取规范化后的 Chrome 语言模式，兼容无该字段的旧版固定英文配置。
+
+    :param preferences: settings.json 字典。
+    :return: 'auto' 或 CHROME_LOCALE_SPECS 中的语言码。
+    """
+    raw_mode = preferences.get('browser_language_mode')
+    if isinstance(raw_mode, str) and (raw_mode == 'auto' or raw_mode in CHROME_LOCALE_SPECS):
+        return raw_mode
+
+    # 旧版仅保存 browser_language=True 时固定为 en-US，升级后保持 en-US 不突变为其他语种。
+    if preferences.get('browser_language'):
+        return 'en-US'
+
+    return 'auto'
+
+
+def _effective_browser_language_applied(preferences, mode):
+    """解析最近一次已写入 Chrome 的语言代码，兼容旧版仅有备份文件的存量状态。
+
+    :param preferences: settings.json 字典。
+    :param mode: 规范化后的语言模式。
+    :return: 已应用语言码；未接管或尚未落盘时返回 ''。
+    """
+    applied = str(preferences.get('browser_language_applied') or '')
+    if applied in CHROME_LOCALE_SPECS:
+        return applied
+
+    if (preferences.get('browser_language')
+            and 'browser_language_mode' not in preferences
+            and mode == 'en-US'
+            and (DATA / CHROME_LANGUAGE_BACKUP).exists()):
+        return 'en-US'
+
+    return ''
+
+
+def browser_language_summary(preferences=None, running=None):
+    """汇总前端展示所需的 11 个 Chrome 语言状态与同步检测字段。
+
+    :param preferences: 可选的当前设置字典；为空时从磁盘读取。
+    :param running: 可选的已知网络服务运行态；未连接时自动模式不沿用旧出口国家作为当前目标。
+    :return: 包含开关、模式、目标、已应用、待生效、实际语言及偏移标记的字典。
+    """
+    prefs = settings() if preferences is None else preferences
+    enabled = bool(prefs.get('browser_language'))
+    mode = normalized_browser_language_mode(prefs)
+    applied = _effective_browser_language_applied(prefs, mode)
+
+    raw_pending = str(prefs.get('browser_language_pending') or '')
+    pending = raw_pending if (raw_pending == 'restore' or raw_pending in CHROME_LOCALE_SPECS) else ''
+
+    raw_country = str(prefs.get('browser_language_country_code') or '')
+    country_code = raw_country if re.fullmatch(r'[A-Z]{2}', raw_country) else ''
+
+    target = ''
+    fallback = False
+    if enabled and mode == 'auto':
+        is_running = bool(service_status().get('running')) if running is None else bool(running)
+        if not is_running:
+            country_code = ''
+        else:
+            target, fallback = resolve_country_chrome_locale(country_code)
+    elif enabled:
+        target = mode
+
+    # 仅在当前存在明确可同步的目标语言时检测偏移，避免未连接或归属地未知时出现无法执行的「重新同步」。
+    inspected = inspect_chrome_language({
+        **prefs,
+        'browser_language': enabled,
+        'browser_language_applied': target if enabled else '',
+        'browser_language_pending': pending,
+    })
+
+    return {
+        'browser_language': enabled,
+        'browser_language_mode': mode,
+        'browser_language_target': target,
+        'browser_language_applied': applied,
+        'browser_language_pending': pending,
+        'browser_language_live': inspected['browser_language_live'],
+        'browser_language_drifted': inspected['browser_language_drifted'],
+        'browser_language_fallback': fallback,
+        'browser_language_country_code': country_code,
+        'chrome_installed': inspected['chrome_installed'],
+        'chrome_running': inspected['chrome_running'],
+    }
+
+
+def _all_chrome_profiles_match_target(target):
+    """检查当前生效的 AppleLanguages 与全部非系统 Profile 是否均已等价于目标语言。
+
+    :param target: CHROME_LOCALE_SPECS 中的语言码。
+    :return: UI 与全部可读 Profile 均已匹配目标语言时为真。
+    """
+    ui_list = _read_chrome_apple_languages() or _read_plist_languages(GLOBAL_PREFS_PLIST) or []
+    ui_norm = _normalize_chrome_locale_tag(ui_list[0]) if ui_list else ''
+    profile_paths = chrome_profiles()
+    if not ui_norm and not profile_paths:
+        return False
+
+    if not _chrome_locale_matches_expected(target, ui_norm, '', False):
+        return False
+
+    for path in profile_paths:
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+
+        raw = _profile_primary_web_locale(payload)
+        if not raw or not _chrome_locale_matches_expected(target, '', _normalize_chrome_locale_tag(raw), True):
+            return False
+
+    return True
+
+
+def _apply_or_queue_chrome_target(preferences, target, restart_now=False, fail_on_stale_lock=False):
+    """按 Chrome 当前运行态执行离线直写、登记 pending 或手动退出重开落盘。
+
+    :param preferences: 待更新并写盘的 settings.json 字典（调用方须已持有 operation.lock）。
+    :param target: 目标语言码或 'restore'。
+    :param restart_now: 用户是否已二次确认立即退出并重开 Chrome。
+    :param fail_on_stale_lock: 非重启立即同步模式下，若无 Chrome 进程但存在残留锁是否显式报错。
+    :return: 'already' | 'applied' | 'queued' | 'restarted'。
+    """
+    mode = normalized_browser_language_mode(preferences)
+    applied = _effective_browser_language_applied(preferences, mode)
+
+    if target == 'restore':
+        has_backup = (DATA / CHROME_LANGUAGE_BACKUP).exists()
+        if not has_backup:
+            preferences['browser_language_pending'] = ''
+            preferences['browser_language_applied'] = ''
+            put_json(DATA / 'settings.json', preferences)
+            return 'already'
+
+    if target in CHROME_LOCALE_SPECS and not restart_now:
+        if applied == target:
+            check = inspect_chrome_language({
+                **preferences,
+                'browser_language': True,
+                'browser_language_applied': target,
+                'browser_language_pending': '',
+            })
+            if not check['browser_language_drifted']:
+                preferences['browser_language_applied'] = target
+                preferences['browser_language_pending'] = ''
+                put_json(DATA / 'settings.json', preferences)
+                return 'already'
+
+        if (not applied
+                and not (DATA / CHROME_LANGUAGE_BACKUP).exists()
+                and not chrome_offline_ready()
+                and _all_chrome_profiles_match_target(target)):
+            # 首次开启且运行中的 Chrome 本身已是目标语言，不产生自我矛盾的重启提示，也不创建空备份。
+            preferences['browser_language_pending'] = ''
+            put_json(DATA / 'settings.json', preferences)
+            return 'already'
+
+    if restart_now:
+        # 退出前先持久化 pending：若退出超时或 SingletonLock 残留，待生效目标不会丢失。
+        preferences['browser_language_pending'] = target
+        put_json(DATA / 'settings.json', preferences)
+
+        was_running = quit_chrome()
+        deadline = time.monotonic() + 5.0
+        while not chrome_offline_ready() and time.monotonic() < deadline:
+            time.sleep(0.2)
+
+        with _chrome_language_lock():
+            if not chrome_offline_ready():
+                raise RuntimeError('Chrome 锁文件尚未释放，请手动打开并正常退出一次 Chrome 后再试。')
+            apply_chrome_language_target(target)
+
+        preferences['browser_language_applied'] = '' if target == 'restore' else target
+        preferences['browser_language_pending'] = ''
+        put_json(DATA / 'settings.json', preferences)
+        if was_running:
+            subprocess.run(['/usr/bin/open', '-a', 'Google Chrome', '--args', '--restore-last-session'], capture_output=True)
+            return 'restarted'
+        return 'applied'
+
+    with _chrome_language_lock():
+        if chrome_offline_ready():
+            apply_chrome_language_target(target)
+            preferences['browser_language_applied'] = '' if target == 'restore' else target
+            preferences['browser_language_pending'] = ''
+            put_json(DATA / 'settings.json', preferences)
+            return 'applied'
+
+        if fail_on_stale_lock and not chrome_pids() and os.path.lexists(CHROME_ROOT / 'SingletonLock'):
+            preferences['browser_language_pending'] = target
+            put_json(DATA / 'settings.json', preferences)
+            raise RuntimeError('Chrome 锁文件尚未释放，请手动打开并正常退出一次 Chrome 后再试。')
+
+    preferences['browser_language_pending'] = target
     put_json(DATA / 'settings.json', preferences)
-    if was_running:
-        subprocess.run(['/usr/bin/open', '-a', 'Google Chrome', '--args', '--restore-last-session'], capture_output=True)
-    return {**status(), 'message': ('Chrome 语言已改为 en-US' if enabled else 'Chrome 语言已恢复原设置') +
-            ('，已重新打开并恢复标签页。' if was_running else '，下次打开 Chrome 时生效。')}
+    return 'queued'
+
+
+def _cached_country_code_for_ip(address):
+    """纯本地读取指定公网 IP 的归属地国家代码，零网络请求。
+
+    :param address: 公网 IP 字符串。
+    :return: 两位大写国家代码；未缓存或无效时返回 ''。
+    """
+    if not isinstance(address, str) or not address.strip():
+        return ''
+
+    try:
+        normalized = public_location_ip(address)
+    except ValueError:
+        return ''
+
+    cached = cached_exit_location(read_exit_locations().get(normalized), normalized, time.time())
+    if cached.get('status') in ('ok', 'stale') and cached.get('country_code'):
+        return cached['country_code']
+
+    return ''
+
+
+def _reconcile_auto_language_in_preferences(preferences, address, country_code=''):
+    """在已持有 operation.lock 的前提下，按实测出口 IP 的国家代码自动对齐 Chrome 语言。
+
+    :param preferences: 当前 settings.json 字典。
+    :param address: 最新已验证的公网出口 IP。
+    :param country_code: 可选已知国家代码；为空时仅查本地归属地缓存。
+    :return: 是否发生了设置更新或语言落盘。
+    """
+    if not preferences.get('browser_language') or normalized_browser_language_mode(preferences) != 'auto':
+        return False
+
+    if not chrome_installed():
+        return False
+
+    code = country_code if (isinstance(country_code, str) and re.fullmatch(r'[A-Z]{2}', country_code)) else ''
+    if not code:
+        code = _cached_country_code_for_ip(address)
+
+    if not code:
+        # 切到尚未确认归属地的新出口时同步作废上一出口遗留的待生效语言，避免归属地解析前关闭 Chrome 误写旧国家语言。
+        changed = False
+        if preferences.get('browser_language_country_code'):
+            preferences['browser_language_country_code'] = ''
+            changed = True
+        if preferences.get('browser_language_pending') in CHROME_LOCALE_SPECS:
+            preferences['browser_language_pending'] = ''
+            changed = True
+        if changed:
+            put_json(DATA / 'settings.json', preferences)
+        return changed
+
+    preferences['browser_language_country_code'] = code
+    preferences['browser_language_mode'] = 'auto'
+    target, _ = resolve_country_chrome_locale(code)
+    if not target:
+        put_json(DATA / 'settings.json', preferences)
+        return True
+
+    _apply_or_queue_chrome_target(preferences, target, restart_now=False)
+    return True
+
+
+def reconcile_auto_browser_language_on_verified_ip(address, country_code=''):
+    """供连接、订阅更新、重检与恢复事务在已持 operation.lock 时触发自动跟随对齐。
+
+    :param address: 最新实测出口 IP。
+    :param country_code: 可选已知国家代码；缺省仅读本地归属地缓存。
+    :return: 是否更新了语言状态。
+    """
+    if not address:
+        return False
+
+    preferences = settings()
+    return _reconcile_auto_language_in_preferences(preferences, address, country_code=country_code)
+
+
+def set_browser_language(enabled, mode=None, restart_now=False, fail_on_stale_lock=False):
+    """更新 Chrome 语言开关与模式，按运行态离线直写、登记待重启生效或立即退出重开。
+
+    :param enabled: 是否开启 Chrome 语言接管。
+    :param mode: 'auto' 或内置语言代码；None 时沿用当前已保存模式。
+    :param restart_now: 为真时正常退出并重开 Chrome 以立即应用。
+    :param fail_on_stale_lock: 非重启立即同步模式下遇到无进程残留锁是否显式抛错。
+    :return: 最新应用状态与操作提示文案。
+    """
+    preferences = settings()
+    chosen_mode = normalized_browser_language_mode(preferences) if mode is None else str(mode).strip()
+    if chosen_mode != 'auto' and chosen_mode not in CHROME_LOCALE_SPECS:
+        raise ValueError('不支持的 Chrome 语言选项。')
+
+    if not chrome_installed():
+        raise RuntimeError('未找到 Google Chrome，请先安装并打开一次。')
+
+    # 改写 mode 前先把旧版 v1 隐式已应用的 en-US 固化下来，防止后续切换再撤回时丢失基线。
+    prior_mode = normalized_browser_language_mode(preferences)
+    prior_applied = _effective_browser_language_applied(preferences, prior_mode)
+    if prior_applied and not preferences.get('browser_language_applied'):
+        preferences['browser_language_applied'] = prior_applied
+
+    preferences['browser_language'] = bool(enabled)
+    preferences['browser_language_mode'] = chosen_mode
+
+    if not enabled:
+        outcome = _apply_or_queue_chrome_target(
+            preferences,
+            'restore',
+            restart_now=bool(restart_now),
+            fail_on_stale_lock=bool(fail_on_stale_lock),
+        )
+        messages = {
+            'already': 'Chrome 语言已是原设置。',
+            'applied': 'Chrome 语言已恢复原设置，下次打开 Chrome 时生效。',
+            'restarted': 'Chrome 语言已恢复原设置，已重新打开并恢复标签页。',
+            'queued': '已记录还原请求，下次关闭重开 Chrome 后恢复原设置。',
+        }
+        return {**status(), 'message': messages[outcome]}
+
+    if chosen_mode == 'auto':
+        live_state = service_status()
+        verified_ip = preferences.get('last_verified_ip', '') if live_state.get('running') else ''
+        code = _cached_country_code_for_ip(verified_ip)
+        if not code and verified_ip:
+            fetched = _query_exit_location(verified_ip)
+            if fetched.get('status') in ('ok', 'stale') and fetched.get('country_code'):
+                code = fetched['country_code']
+
+        if not code:
+            preferences['browser_language_country_code'] = ''
+            preferences['browser_language_pending'] = ''
+            put_json(DATA / 'settings.json', preferences)
+            return {**status(), 'message': '已设为跟随出口 IP，连接并确认出口地点后将自动匹配 Chrome 语言。'}
+
+        preferences['browser_language_country_code'] = code
+        target, _ = resolve_country_chrome_locale(code)
+    else:
+        target = chosen_mode
+
+    outcome = _apply_or_queue_chrome_target(
+        preferences,
+        target,
+        restart_now=bool(restart_now),
+        fail_on_stale_lock=bool(fail_on_stale_lock),
+    )
+    label = CHROME_LOCALE_SPECS[target]['label']
+    messages = {
+        'already': f'Chrome 语言已是 {label} ({target})。',
+        'applied': f'Chrome 语言已设为 {label} ({target})，下次打开 Chrome 时生效。',
+        'restarted': f'Chrome 语言已设为 {label} ({target})，已重新打开并恢复标签页。',
+        'queued': f'Chrome 语言将在下次关闭重开后切换为 {label} ({target})。',
+    }
+    return {**status(), 'message': messages[outcome]}
+
+
+def flush_browser_language():
+    """在已持有 operation.lock 的前提下，若 Chrome 已离线且存在 pending 则静默完成原子落盘。
+
+    :return: flushed 为真时附带完整最新 status()，否则仅返回 {'flushed': False}。
+    """
+    preferences = settings()
+    pending = str(preferences.get('browser_language_pending') or '')
+    if not pending or (pending != 'restore' and pending not in CHROME_LOCALE_SPECS):
+        return {'flushed': False}
+
+    with _chrome_language_lock():
+        if not chrome_offline_ready():
+            return {'flushed': False}
+        apply_chrome_language_target(pending)
+
+    preferences['browser_language_applied'] = '' if pending == 'restore' else pending
+    preferences['browser_language_pending'] = ''
+    put_json(DATA / 'settings.json', preferences)
+    return {**status(), 'flushed': True}
+
+
+def flush_browser_language_with_bounded_lock():
+    """供 Chrome 退出事件后台调用：最多等待 3 秒获取 operation.lock，繁忙时放弃不报错。
+
+    :return: flush_browser_language 结果字典。
+    """
+    with _bounded_exclusive_lock(LIBRARY / 'operation.lock', timeout_seconds=3.0) as acquired:
+        if not acquired:
+            return {'flushed': False, 'reason': 'busy'}
+        return flush_browser_language()
 
 
 def executable():
@@ -3535,6 +4498,8 @@ def select_and_apply(uid=None, profile_id=None, relay=None, start=False, global_
     if preferences.get('sync_timezone') and result.get('ip'):
         timezone, warning = follow_exit_timezone(result['ip'], result if auto_pool else None)
         result['message'] += warning or ' 系统时区已跟随出口设为 ' + timezone + '。'
+    if result.get('ip'):
+        reconcile_auto_browser_language_on_verified_ip(result['ip'])
 
     return connection_reply(result)
 
@@ -4098,6 +5063,8 @@ def update_subscription(uid):
         if preferences.get('sync_timezone') and result.get('ip'):
             timezone, warning = follow_exit_timezone(result['ip'], result if running_auto else None)
             result['message'] += warning or ' 系统时区已跟随出口设为 ' + timezone + '。'
+        if result.get('ip'):
+            reconcile_auto_browser_language_on_verified_ip(result['ip'])
         return connection_reply(result)
 
     save_subscription(item, config)
@@ -4402,7 +5369,9 @@ def status(state=None):
             'route_exclude_path': route_exclude['path'],
             'route_exclude_error': route_exclude['error'],
             'route_exclude_pending': route_exclude_pending,
-            'sync_timezone': bool(preferences.get('sync_timezone')), 'browser_language': bool(preferences.get('browser_language')), 'timezone': state.get('timezone', '') if running else '', 'service_status': state.get('service_status', 'unavailable'),
+            'sync_timezone': bool(preferences.get('sync_timezone')),
+            **browser_language_summary(preferences, running=running),
+            'timezone': state.get('timezone', '') if running else '', 'service_status': state.get('service_status', 'unavailable'),
             'running': running, 'tun': bool(state.get('tun')),
             'mode': 'rule' if running else 'stopped', 'mixed_port': state.get('mixed_port', MIXED_PORT),
             'configured_exit': configured, 'backup': (DATA / 'last-backup').exists(),
@@ -4712,7 +5681,9 @@ def verify(reselect_fastest=False):
         timezone_notice,
         compat_notice,
     )
+    reconcile_auto_browser_language_on_verified_ip(address)
     return {**verified, **generation_fields, **summary, **timezone_fields,
+            **browser_language_summary(settings(), running=True),
             'ip': address, 'verified_at': preferences['verified_at'], 'message': message}
 
 
@@ -4859,6 +5830,8 @@ def silent_verify():
             latest_preferences['verified_selection_version'] = selection_version
 
         put_json(DATA / 'settings.json', latest_preferences)
+        _reconcile_auto_language_in_preferences(latest_preferences, actual)
+        language_summary = browser_language_summary(latest_preferences, running=True)
         active_auto_subs = latest_preferences.get('active_auto_subscriptions') if auto_mode else {}
 
     # 释放 operation.lock 后再执行时区查询与 XPC 设置，避免网络请求阻塞用户操作。
@@ -4877,6 +5850,7 @@ def silent_verify():
         'link_state': str(after.get('link_state') or ''),
         'tun_healthy': bool(after.get('tun_healthy')),
         **summary,
+        **language_summary,
     })
 
 
@@ -5115,6 +6089,8 @@ def restore():
     if preferences.get('sync_timezone') and result.get('ip'):
         timezone, warning = follow_exit_timezone(result['ip'], result if is_auto_config(config) else None)
         result['message'] += warning or ' 系统时区已跟随出口设为 ' + timezone + '。'
+    if result.get('ip'):
+        reconcile_auto_browser_language_on_verified_ip(result['ip'])
     return connection_reply(result)
 
 
@@ -5447,7 +6423,14 @@ def dispatch(request):
     """
     op = request['op']
     if op == 'exit_location': return exit_location(request.get('ip'))
-    if op == 'set_browser_language': return set_browser_language(bool(request.get('enabled')))
+    if op == 'set_browser_language':
+        return set_browser_language(
+            bool(request.get('enabled')),
+            request.get('mode'),
+            bool(request.get('restart_now')),
+            bool(request.get('fail_on_stale_lock')),
+        )
+    if op == 'flush_browser_language': return flush_browser_language()
     if op == 'set_sync_timezone': return set_sync_timezone(bool(request.get('enabled')), request.get('ip', ''))
     if op == 'deferred_checks': return deferred_checks()
     if op == 'silent_verify': return silent_verify()
@@ -5558,6 +6541,10 @@ def main():
                         result = {'ok': False, 'error': cancelled}
                     elif not (result.get('ok') and result.get('status') == 'ok'):
                         result = {'ok': True, 'status': 'cancelled', 'deferred_checks_pending': False}
+            print(json.dumps(result, ensure_ascii=False))
+            return
+        if request.get('op') == 'flush_browser_language':
+            result = {'ok': True, **flush_browser_language_with_bounded_lock()}
             print(json.dumps(result, ensure_ascii=False))
             return
         if request.get('op') in ('exit_location', 'prewarm', 'check_update', 'get_route_exclude'):
