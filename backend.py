@@ -1241,9 +1241,17 @@ def has_pending_route_exclude(active, effective_cidrs, gateways,
 
 
 def resolve_relay_choice(uid, source_config, preferences, explicit_relay=None):
-    """集中解析订阅中转选择：显式值优先且无效报错，未指定时保留有效历史值，否则默认自动选择。"""
+    """根据订阅解析中转选择，用户明确指定的节点失效时直接报错。
+
+    :param uid: 订阅标识。
+    :param source_config: 订阅配置字典。
+    :param preferences: 本机选择设置字典。
+    :param explicit_relay: 用户本次指定的节点名或自动选择标识。
+    :return: 中转名称，无可选节点且未指定时返回空字符串。
+    """
     names = available_nodes(source_config)
 
+    # 显式指定失效不能沿用旧选择，否则实际连接的线路会与用户选择不符。
     if explicit_relay is not None and explicit_relay != '':
         if explicit_relay == AUTO_RELAY:
             if not names:
@@ -1254,13 +1262,21 @@ def resolve_relay_choice(uid, source_config, preferences, explicit_relay=None):
             raise ValueError('所选中转节点已不在订阅中，请刷新后重新选择。')
         return explicit_relay
 
-    saved = (preferences.get('relays') or {}).get(uid, '')
-    if saved == AUTO_RELAY:
-        return AUTO_RELAY if names else ''
+    return _saved_relay_choice(uid, names, preferences)
 
+def _saved_relay_choice(uid, names, preferences):
+    """从已筛选的节点中恢复上次选择。
+
+    :param uid: 订阅标识。
+    :param names: 按订阅顺序排列的可选节点名列表。
+    :param preferences: 本机选择设置字典。
+    :return: 有效的历史中转名，失效时有节点则自动选择，否则返回空字符串。
+    """
+    saved = (preferences.get('relays') or {}).get(uid, '')
     if saved and not is_reserved_relay_name(saved) and saved in names:
         return saved
 
+    # 自动选择本身是保留名，不在真实节点列表中。
     return AUTO_RELAY if names else ''
 
 
@@ -1726,10 +1742,36 @@ INFO_NODE_WORDS = ('剩余', '重置', '到期', '官网', '发布页', '全红'
 INFO_NODE_USAGE = re.compile(r'\d+(\.\d+)?\s*[KMGT]i?B\s*[|/]', re.IGNORECASE)
 
 
+def _is_info_node(name):
+    """识别订阅用来展示套餐信息的节点。
+
+    :param name: 原始节点名字符串。
+    :return: 名称包含套餐关键词或流量说明时为 True。
+    """
+    lower_name = name.lower()
+
+    return any(word in lower_name for word in INFO_NODE_WORDS) or INFO_NODE_USAGE.search(name) is not None
+
+def _selectable_proxies(config):
+    """按订阅顺序遍历可供用户或自动选点使用的代理。
+
+    :param config: 原始或缓存的订阅配置字典。
+    :yield: 去重并排除套餐信息后的原始节点字典。
+    """
+
+    # 套餐说明只从可选列表中排除，手动配置和测速一致性校验仍使用完整代理清单。
+    for node in filtered_subscription(config)['proxies']:
+        if not _is_info_node(node['name']):
+            yield node
+
 def available_nodes(config):
-    names = [item['name'] for item in filtered_subscription(config).get('proxies', [])]
-    return [name for name in names
-            if not any(word in name.lower() for word in INFO_NODE_WORDS) and not INFO_NODE_USAGE.search(name)]
+    """读取订阅中的可选节点名称。
+
+    :param config: 原始或缓存的订阅配置字典。
+    :return: 保持订阅顺序和原始大小写的节点名列表。
+    """
+
+    return [node['name'] for node in _selectable_proxies(config)]
 
 
 def _chunk_auto_groups(names, prefix):
@@ -1745,20 +1787,21 @@ def _chunk_auto_groups(names, prefix):
 
 
 def _collect_auto_candidates(uid, raw_config, limit):
-    """从单个订阅缓存提取按序且通过 Swift 策略预筛的自动池候选节点，最多返回 limit 个。"""
-    filtered = filtered_subscription(raw_config)
-    allowed_names = set(available_nodes(filtered))
+    """按订阅顺序提取通过 Swift 策略预筛的候选节点。
+
+    :param uid: 订阅标识。
+    :param raw_config: 订阅缓存字典。
+    :param limit: 本池剩余的候选名额。
+    :return: 使用内部名称的代理字典列表。
+    """
     collected = []
 
-    for node in filtered['proxies']:
+    # 保持订阅顺序，只有通过字段校验的节点才占用名额。
+    for node in _selectable_proxies(raw_config):
         if len(collected) >= limit:
             break
 
-        orig_name = node['name']
-        if orig_name not in allowed_names:
-            continue
-
-        internal_name = f'{AUTO_PROXY_PREFIX}{uid}:{orig_name}'
+        internal_name = f"{AUTO_PROXY_PREFIX}{uid}:{node['name']}"
         prepared = prepare_auto_pool_proxy(node, internal_name)
         if prepared is None:
             continue
@@ -1893,25 +1936,45 @@ def valid_node_delay(result):
 
 
 def cached_node_delays(uid, config):
+    """读取订阅中可选节点的测速结果。
+
+    :param uid: 订阅标识。
+    :param config: 订阅配置字典。
+    :return: 以节点名为键的有效测速结果字典。
+    """
+
+    return _cached_delays_for_proxies(uid, _selectable_proxies(config))
+
+def _cached_delays_for_proxies(uid, proxies):
+    """按本次筛选出的节点逐个核对测速缓存。
+
+    :param uid: 订阅标识。
+    :param proxies: 按订阅顺序提供可选代理字典的可迭代对象。
+    :return: 不包含节点凭据和摘要的测速结果字典。
+    """
     records = read_node_delay_cache().get(uid, {})
-    if not isinstance(records, dict):
+    if not isinstance(records, dict) or not records:
         return {}
-    filtered = filtered_subscription(config)
+
+    # 同名节点改过凭据或传输选项时，不能显示旧配置测得的延迟。
     result = {}
-    nodes = {node['name']: node for node in filtered.get('proxies', [])}
-    for name in available_nodes(filtered):
+    for node in proxies:
+        name = node['name']
         entry = records.get(name)
         if (not valid_node_delay(entry) or entry.get('measurement_version') != NODE_DELAY_MEASUREMENT_VERSION or
                 entry.get('method') != NODE_DELAY_METHOD or
-                entry.get('digest') != node_digest(nodes[name])):
+                entry.get('digest') != node_digest(node)):
             continue
+
         try:
             datetime.datetime.fromisoformat(entry['tested_at'])
         except (KeyError, TypeError, ValueError):
             continue
+
         result[name] = {'status': entry['status'], 'tested_at': entry['tested_at']}
         if entry['status'] == 'ok':
             result[name]['delay_ms'] = entry['delay_ms']
+
     return result
 
 
@@ -2083,39 +2146,63 @@ def offline_node_delays(nodes):
 
 
 def node_delays(uid, names):
+    """检测当前订阅中的指定节点，配置未变时合并本批测速结果。
+
+    :param uid: 当前订阅标识。
+    :param names: 按请求顺序排列的节点名列表。
+    :return: 订阅标识及本批节点的测速结果字典。
+    """
+    invalid_names = f'延迟检测需要订阅编号和 1–{NODE_DELAY_MAX_NAMES} 个不重复的节点名称。'
     if (not isinstance(uid, str) or not uid or not isinstance(names, list) or
             not 1 <= len(names) <= NODE_DELAY_MAX_NAMES or
-            any(not isinstance(name, str) or not name for name in names) or
-            len(set(names)) != len(names)):
-        raise ValueError('延迟检测需要订阅编号和 1–' + str(NODE_DELAY_MAX_NAMES) + ' 个不重复的节点名称。')
+            any(not isinstance(name, str) or not name for name in names)):
+        raise ValueError(invalid_names)
+
+    requested = set(names)
+    if len(requested) != len(names):
+        raise ValueError(invalid_names)
+
     if any(is_reserved_relay_name(name) for name in names):
         raise ValueError('只能检测当前订阅中可用的机场节点。')
+
     require_settled()
     state = known_service_status(allow_stopped_error=True)
     running = bool(state.get('running'))
+
     # 仅在服务运行且当前配置为自动模式时拦截手动测速；停止后由界面按编辑草稿决定，不读磁盘拦截。
     if running:
         active_cfg = read_json(DATA / 'active.json', None)
         if state.get('auto_relay') or is_auto_config(active_cfg):
             raise ValueError('自动选择模式运行中不支持手动节点测速。')
+
+    # 摘要已覆盖当前订阅全部规范化代理，只需对本次请求的名称排除套餐信息。
     source, digests = node_delay_context(uid, running=running)
-    allowed = set(available_nodes(source))
-    if any(name not in allowed or is_reserved_relay_name(name) for name in names):
+    if any(name not in digests or _is_info_node(name) for name in names):
         raise ValueError('只能检测当前订阅中可用的机场节点。')
-    by_name = {node['name']: node for node in source['proxies']}
-    response = service('node_delays', names=names) if running else offline_node_delays([by_name[name] for name in names])
+
+    # 运行中的服务只接收名称，离线测速才需要按请求顺序组装完整节点。
+    if running:
+        response = service('node_delays', names=names)
+    else:
+        by_name = {node['name']: node for node in source['proxies'] if node['name'] in requested}
+        response = offline_node_delays([by_name[name] for name in names])
+
+    # 响应顺序可不同，数量和名称集合必须同时匹配，防止漏测、重复或混入其他节点。
     results = response.get('results')
     if (not isinstance(results, list) or len(results) != len(names) or
-            any(not valid_node_delay(item) or item.get('name') not in names for item in results) or
-            len({item['name'] for item in results}) != len(names)):
+            any(not valid_node_delay(item) or not isinstance(item.get('name'), str) for item in results) or
+            {item['name'] for item in results} != requested):
         raise RuntimeError('节点延迟结果格式不正确，请刷新后重试。')
+
     # 测速期间开始了连接、切换或停止：结果可能测在正在切换的内核上，整轮丢弃。
     if CANCEL_PROBES.is_set():
         raise RuntimeError('节点测速已被新的网络操作中止。')
+
     # 其他进程可能在检测期间改动选择或缓存，不能把结果归到新配置上。
     _, latest_digests = node_delay_context(uid, running=running)
     if latest_digests != digests:
         raise RuntimeError('检测期间订阅节点发生变化，请重新检测。')
+
     tested_at = now()
     measured = {}
     new_records = {}
@@ -2482,8 +2569,10 @@ def generate_config(config, profile, relay, preferences, auto_pool=None, route_e
         proxy_groups = copy.deepcopy(pool['proxy_groups'])
     else:
         filtered = filtered_subscription(config)
-        nodes = available_nodes(filtered)
-        if is_reserved_relay_name(relay) or relay not in nodes:
+
+        # 可选性只决定中转组成员，内核仍需完整的订阅代理清单。
+        if (is_reserved_relay_name(relay) or not any(node['name'] == relay for node in filtered['proxies'])
+                or _is_info_node(relay)):
             raise ValueError('所选中转节点已不在订阅中，请刷新并重新选择。')
 
         proxies = numeric_ports(copy.deepcopy(filtered['proxies'])) + ([static_proxy(profile)] if profile else [])
@@ -3890,16 +3979,25 @@ def parse_subscription_text(content):
 
 
 def save_subscription(item, config):
+    """校验并保存订阅，按本次可选节点更新中转选择。
+
+    :param item: 订阅目录项字典。
+    :param config: 规范化的订阅配置字典。
+    :return: 无。
+    """
     require_settled()
     validate_subscription(config)
+
     entries = subscriptions()
     is_new = not any(entry['uid'] == item['uid'] for entry in entries)
     if is_new:
         entries.append(item)
     else:
         entries = [item if entry['uid'] == item['uid'] else entry for entry in entries]
+
     put_json(cache_path(item), config)
     put_json(DATA / 'subscriptions.json', entries)
+
     preferences = settings(create=True)
     names = available_nodes(config)
     changed = False
@@ -3913,7 +4011,7 @@ def save_subscription(item, config):
         preferences['relays'][item['uid']] = AUTO_RELAY if names else ''
         changed = True
     else:
-        resolved = resolve_relay_choice(item['uid'], config, preferences)
+        resolved = _saved_relay_choice(item['uid'], names, preferences)
         if preferences['relays'].get(item['uid']) != resolved:
             preferences['relays'][item['uid']] = resolved
             changed = True
@@ -4239,14 +4337,19 @@ def status(state=None):
     preferences = settings()
     entries = subscriptions()
     selected = next((item for item in entries if item['uid'] == preferences['current_subscription_uid']), None)
-    config = filtered_subscription(cached(selected)) if selected else {'proxies': []}
+    proxies = list(_selectable_proxies(cached(selected))) if selected else []
     state = service_status() if state is None else state
     running = bool(state.get('running'))
     active = read_json(DATA / 'active.json', None) if running else None
-    selected_profile = next((profile for profile in profiles() if profile['id'] == preferences['selected_profile_id']), None)
+
+    # 选中项与返回列表共用本次读取，已连接时仍以活动配置中的出口为准。
+    profile_list = profiles()
+    selected_profile = next((profile for profile in profile_list if profile['id'] == preferences['selected_profile_id']), None)
     configured = summary_proxy(active) if running else ({key: selected_profile[key] for key in ('server', 'port', 'protocol')} if selected_profile else None)
 
-    relay = resolve_relay_choice(selected['uid'], config, preferences) if selected else ''
+    # 中转选择、界面顺序和延迟摘要使用同一批可选节点，不跨请求缓存订阅。
+    names = [node['name'] for node in proxies]
+    relay = _saved_relay_choice(selected['uid'], names, preferences) if selected else ''
     running_auto = running and (bool(state.get('auto_relay')) if 'auto_relay' in state else is_auto_config(active))
     auto_relay = running_auto if running else (relay == AUTO_RELAY)
 
@@ -4270,7 +4373,7 @@ def status(state=None):
             'subscription_uid': selected['uid'] if selected else '',
             'subscriptions': public_subscriptions(entries, preferences['current_subscription_uid']),
             'subscription_usage': public_subscription_usage(selected.get('usage') if selected else None),
-            'nodes': available_nodes(config), 'node_delays': cached_node_delays(selected['uid'], config) if selected else {},
+            'nodes': names, 'node_delays': _cached_delays_for_proxies(selected['uid'], proxies) if selected else {},
             'relay': relay,
             'auto_relay': auto_relay,
             **summary,
@@ -4282,7 +4385,7 @@ def status(state=None):
             'link_state': str(state.get('link_state') or '') if running else 'inactive',
             'tun_healthy': bool(state.get('tun_healthy')) if 'tun_healthy' in state else bool(state.get('tun')),
             'capabilities': state.get('capabilities') if isinstance(state.get('capabilities'), list) else [],
-            'profiles': profiles(), 'selected_profile_id': preferences['selected_profile_id'], 'selected_id': preferences['selected_profile_id'],
+            'profiles': profile_list, 'selected_profile_id': preferences['selected_profile_id'], 'selected_id': preferences['selected_profile_id'],
             'migrated': bool(preferences.get('migrated_at')), 'global_static': bool(preferences.get('global_static')), 'direct_whitelist': preferences.get('direct_whitelist') or [],
             'relay_only_targets': preferences.get('relay_only_targets', []),
             'route_exclude_builtin': route_exclude['builtin'],

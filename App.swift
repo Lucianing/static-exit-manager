@@ -2259,21 +2259,47 @@ enum Palette {
     static let dangerBorder = dynamic(0xFECDCA, 0x5A2A26)
 }
 
-enum ExpiryStatus { case ok, soon, expired, unknown }
+/// 剩余天数仅供本次静态 IP 列表计算使用，不随资料保存。
+private struct ProfileListRow: Identifiable {
+    enum ExpiryStatus { case ok, soon, expired, unknown }
 
-extension ExitProfile {
-    /// 到期日只取前 10 位 yyyy-MM-dd；未填写或无法解析时为 nil。
-    var daysLeft: Int? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        guard let date = formatter.date(from: String(expired.prefix(10))) else { return nil }
-        let calendar = Calendar.current
-        return calendar.dateComponents([.day], from: calendar.startOfDay(for: Date()), to: calendar.startOfDay(for: date)).day
-    }
+    let profile: ExitProfile
+    let daysLeft: Int?
+    var id: String { profile.id }
+
     var expiryStatus: ExpiryStatus {
         guard let days = daysLeft else { return .unknown }
+
         return days < 0 ? .expired : (days <= 14 ? .soon : .ok)
+    }
+}
+
+/// 同一次列表计算或清理复核共用当天零点和日期格式器。
+private struct ProfileExpiry {
+    private let calendar = Calendar.current
+    private let formatter = DateFormatter()
+    private let today: Date
+
+    /// 按当前系统时区确定本次计算的日期基准。
+    /// - Parameter date: 用来判断到期日的本地参考时间。
+    init(on date: Date = Date()) {
+        today = calendar.startOfDay(for: date)
+
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = calendar.timeZone
+    }
+
+    /// 计算单条静态 IP 的到期状态，未填写或无法解析时保留未知状态。
+    /// - Parameter profile: 静态 IP 资料。
+    /// - Returns: 带剩余天数的列表行。
+    func row(for profile: ExitProfile) -> ProfileListRow {
+        // 只取日期部分，按本地自然日计算，避免夏令时切换影响天数。
+        let days = formatter.date(from: String(profile.expired.prefix(10))).flatMap {
+            calendar.dateComponents([.day], from: today, to: calendar.startOfDay(for: $0)).day
+        }
+
+        return ProfileListRow(profile: profile, daysLeft: days)
     }
 }
 
@@ -2670,8 +2696,14 @@ struct ContentView: View {
     enum Filter: CaseIterable { case all, ok, soon, expired }
     enum SortKey { case name, expiry }
 
+    // 只在自然日或系统时区变化时通知列表，沿用系统唤醒后的跨日通知。
+    private static let profileDateChanges = NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+        .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))
+        .receive(on: DispatchQueue.main)
+
     @ObservedObject var model: Model
     @Environment(\.scenePhase) private var scenePhase
+    @State private var profileReferenceDate = Date()
     @State private var search = ""
     @State private var filter: Filter = .all
     @State private var sortKey: SortKey = .expiry
@@ -2699,30 +2731,85 @@ struct ContentView: View {
     private var usingStatic: Bool { model.selected != nil }
     private var locked: Bool { model.busy || !model.stateKnown || model.recoveryNeeded }
 
-    private func matches(_ profile: ExitProfile, _ filter: Filter) -> Bool {
-        switch filter {
-        case .all: return true
-        case .ok: return [.ok, .unknown].contains(profile.expiryStatus)
-        case .soon: return profile.expiryStatus == .soon
-        case .expired: return profile.expiryStatus == .expired
-        }
+    /// 统计和清理范围取自全库，只有显示行受搜索、筛选和排序影响。
+    private struct ProfileList {
+        var rows: [ProfileListRow] = []
+        var counts: [Filter: Int] = [:]
+        var purgeableCount = 0
+        var firstUsable: ExitProfile?
     }
 
-    private var filtered: [ExitProfile] {
-        model.profiles
-            .filter { matches($0, filter) }
-            .filter { search.isEmpty || "\($0.name) \($0.server)".localizedCaseInsensitiveContains(search) }
-            .sorted { a, b in
-                switch sortKey {
-                case .name:
-                    let order = a.name.localizedStandardCompare(b.name)
-                    return sortAscending ? order == .orderedAscending : order == .orderedDescending
-                case .expiry:
-                    // 未填写到期时间的排在最后。
-                    let left = a.daysLeft ?? Int.max, right = b.daysLeft ?? Int.max
-                    return sortAscending ? left < right : left > right
-                }
+    /// 按当前日期和时区计算静态 IP 列表，排序比较时复用每条记录的剩余天数。
+    /// - Parameter date: 本轮展示或选择出口时的参考时间。
+    /// - Returns: 全库统计、可见行及原始顺序下的首个可用出口。
+    private func profileList(on date: Date) -> ProfileList {
+        let profiles = model.profiles
+        var list = ProfileList()
+        list.counts[.all] = profiles.count
+        guard !profiles.isEmpty else { return list }
+
+        let expiry = ProfileExpiry(on: date)
+        let selectedFilter = filter
+        let query = search
+        if selectedFilter == .all && query.isEmpty {
+            list.rows.reserveCapacity(profiles.count)
+        }
+
+        for profile in profiles {
+            let row = expiry.row(for: profile)
+            let category: Filter = switch row.expiryStatus {
+            case .ok, .unknown: .ok
+            case .soon: .soon
+            case .expired: .expired
             }
+            list.counts[category, default: 0] += 1
+
+            // 展示时只统计可清理数量，用户确认时才生成删除列表。
+            if canPurge(row) {
+                list.purgeableCount += 1
+            }
+
+            if list.firstUsable == nil && category != .expired {
+                list.firstUsable = profile
+            }
+
+            guard selectedFilter == .all || selectedFilter == category,
+                  query.isEmpty || "\(profile.name) \(profile.server)".localizedCaseInsensitiveContains(query) else {
+                continue
+            }
+
+            list.rows.append(row)
+        }
+
+        list.rows.sort { [sortKey, sortAscending] a, b in
+            switch sortKey {
+            case .name:
+                let order = a.profile.name.localizedStandardCompare(b.profile.name)
+                return sortAscending ? order == .orderedAscending : order == .orderedDescending
+            case .expiry:
+                // 沿用未知日期的排序值，升序时置尾，降序时置首。
+                let left = a.daysLeft ?? Int.max, right = b.daysLeft ?? Int.max
+                return sortAscending ? left < right : left > right
+            }
+        }
+
+        return list
+    }
+
+    /// 判断过期记录是否允许清理，保留已选记录及与当前出口同地址、同端口的记录。
+    /// - Parameter row: 本次核对过到期日的静态 IP 行。
+    /// - Returns: 可以删除时为 true。
+    private func canPurge(_ row: ProfileListRow) -> Bool {
+        row.expiryStatus == .expired && !isConfigured(row.profile) && row.id != model.selected
+    }
+
+    /// 确认清理时按入库顺序复核日期和出口保护条件，不受搜索、筛选和表格排序影响。
+    private var expiredProfileIDs: [String] {
+        let expiry = ProfileExpiry()
+
+        return model.profiles.compactMap { profile in
+            canPurge(expiry.row(for: profile)) ? profile.id : nil
+        }
     }
 
     private func isConfigured(_ profile: ExitProfile) -> Bool {
@@ -3517,13 +3604,13 @@ struct ContentView: View {
 
     // MARK: - 静态 IP 库
 
-    private func count(_ filter: Filter) -> Int { model.profiles.filter { matches($0, filter) }.count }
-    private var expiredIDs: [String] {
-        model.profiles.filter { $0.expiryStatus == .expired && !isConfigured($0) && $0.id != model.selected }.map(\.id)
-    }
-
+    /// 静态 IP 库的分类、表格和清理提示共用本次计算结果。
     private var library: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // 唤醒、重新打开窗口或其他重绘可能早于跨日通知，过了当天就按实时时间计算。
+        let date = Calendar.current.isDateInToday(profileReferenceDate) ? profileReferenceDate : Date()
+        let list = profileList(on: date)
+
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Text("静态 IP 库").font(.system(size: 17, weight: .semibold))
                 Text("\(model.profiles.count)").font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(Palette.text2)
@@ -3545,7 +3632,9 @@ struct ContentView: View {
             } else {
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
-                        ForEach(Filter.allCases, id: \.self) { item in filterChip(item) }
+                        ForEach(Filter.allCases, id: \.self) { item in
+                            filterChip(item, count: list.counts[item, default: 0])
+                        }
                     }
                     Spacer(minLength: 8)
                     HStack(spacing: 8) {
@@ -3558,9 +3647,13 @@ struct ContentView: View {
                     }.padding(.horizontal, 12).frame(width: 220, height: 36)
                         .background(Palette.chip, in: RoundedRectangle(cornerRadius: 10))
                 }
-                profileTable
+                profileTable(list.rows, expiredCount: list.purgeableCount)
             }
-        }.alert("删除这个静态 IP？", isPresented: Binding(get: { profileToDelete != nil }, set: { if !$0 { profileToDelete = nil } }), presenting: profileToDelete) { profile in
+        }
+        .onReceive(Self.profileDateChanges) { _ in
+            profileReferenceDate = Date()
+        }
+        .alert("删除这个静态 IP？", isPresented: Binding(get: { profileToDelete != nil }, set: { if !$0 { profileToDelete = nil } }), presenting: profileToDelete) { profile in
             Button("取消", role: .cancel) { profileToDelete = nil }
             Button("删除", role: .destructive) {
                 model.call(["op": "delete", "id": profile.id])
@@ -3569,11 +3662,17 @@ struct ContentView: View {
         } message: { profile in Text("删除「\(profile.name)」的本机记录和钥匙串密码。删除后，需重新添加才能再次选择这个出口。") }
         .alert("清理已过期的静态 IP？", isPresented: $purging) {
             Button("取消", role: .cancel) {}
-            Button("全部删除", role: .destructive) { purgeExpired(expiredIDs) }
-        } message: { Text("删除 \(expiredIDs.count) 个已过期静态 IP 的本机记录和钥匙串密码。正在使用的出口不会被删除。") }
+            // 弹窗打开后选择、运行出口或日期可能变化，确认时重新核对删除范围。
+            Button("全部删除", role: .destructive) { purgeExpired(expiredProfileIDs) }
+        } message: { Text("删除 \(list.purgeableCount) 个已过期静态 IP 的本机记录和钥匙串密码。正在使用的出口不会被删除。") }
     }
 
-    private func filterChip(_ item: Filter) -> some View {
+    /// 显示静态 IP 分类及全库计数。
+    /// - Parameters:
+    ///   - item: 筛选类别。
+    ///   - count: 该类别在搜索前的记录数。
+    /// - Returns: 可切换筛选条件的按钮视图。
+    private func filterChip(_ item: Filter, count: Int) -> some View {
         let on = filter == item
         let (label, dot): (String, Color?) = switch item {
         case .all: ("全部", nil)
@@ -3581,11 +3680,12 @@ struct ContentView: View {
         case .soon: ("即将到期", Palette.dynamic(0xF79009, 0xFDB022))
         case .expired: ("已过期", Palette.dynamic(0xF04438, 0xF97066))
         }
+
         return Button { filter = item } label: {
             HStack(spacing: 6) {
                 if let dot { Circle().fill(dot).frame(width: 7, height: 7) }
                 Text(label).font(.system(size: 12, weight: .medium))
-                Text("\(count(item))").font(.system(size: 11, design: .monospaced)).foregroundStyle(on ? Palette.accentText : Palette.text3)
+                Text("\(count)").font(.system(size: 11, design: .monospaced)).foregroundStyle(on ? Palette.accentText : Palette.text3)
             }.padding(.horizontal, 12).frame(height: 32)
                 .foregroundStyle(on ? Palette.accentText : Palette.text)
                 .background(on ? Palette.accentSoft : Palette.surface, in: Capsule())
@@ -3617,8 +3717,15 @@ struct ContentView: View {
         }
     }
 
-    private var profileTable: some View {
-        let rows = filtered
+    /// 展示筛选后的静态 IP 和全库清理入口。
+    /// - Parameters:
+    ///   - rows: 已按当前排序方式排列的显示行。
+    ///   - expiredCount: 全库可清理的过期记录数。
+    /// - Returns: 静态 IP 表格视图。
+    private func profileTable(_ rows: [ProfileListRow], expiredCount: Int) -> some View {
+        let lastID = rows.last?.id
+        let selectedServer = model.selectedProfile?.server
+
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 columns(Color.clear, sortButton("名称", .name), Text("代理地址"), Text("协议"), sortButton("到期时间", .expiry))
@@ -3635,8 +3742,8 @@ struct ContentView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, profile in
-                            profileRow(profile, last: index == rows.count - 1)
+                        ForEach(rows) { row in
+                            profileRow(row, last: row.id == lastID)
                         }
                     }
                 }.frame(height: min(CGFloat(rows.count) * 53, 340))
@@ -3644,13 +3751,13 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 0) {
                     Text("显示 \(rows.count) / \(model.profiles.count) 个 · 当前选择 ")
-                    Text(model.selectedProfile?.server ?? "不使用静态 IP")
-                        .font(.system(size: 12, design: model.selectedProfile == nil ? .default : .monospaced)).foregroundStyle(Palette.text)
+                    Text(selectedServer ?? "不使用静态 IP")
+                        .font(.system(size: 12, design: selectedServer == nil ? .default : .monospaced)).foregroundStyle(Palette.text)
                 }.lineLimit(1)
                 Spacer()
-                if !expiredIDs.isEmpty {
+                if expiredCount > 0 {
                     Button { purging = true } label: {
-                        Label("清理已过期（\(expiredIDs.count)）", systemImage: "trash")
+                        Label("清理已过期（\(expiredCount)）", systemImage: "trash")
                     }.buttonStyle(.plain).foregroundStyle(Palette.danger).font(.system(size: 12, weight: .medium)).disabled(model.busy)
                 }
             }.font(.system(size: 12)).foregroundStyle(Palette.text3)
@@ -3661,20 +3768,35 @@ struct ContentView: View {
             .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.border))
     }
 
-    private func profileRow(_ profile: ExitProfile, last: Bool) -> some View {
+    /// 展示一条静态 IP 及其到期状态。
+    /// - Parameters:
+    ///   - row: 当前资料和本轮计算的剩余天数。
+    ///   - last: 是否为末行，决定是否显示分隔线。
+    /// - Returns: 带选择及编辑操作的静态 IP 行视图。
+    private func profileRow(_ row: ProfileListRow, last: Bool) -> some View {
+        let profile = row.profile
         let on = model.selected == profile.id
-        let status = profile.expiryStatus
+        let status = row.expiryStatus
         let expired = status == .expired
-        let days = profile.daysLeft ?? 0
+        let days = row.daysLeft ?? 0
+
         let (pill, pillForeground, pillBackground): (String, Color, Color) = switch status {
         case .expired: ("已过期 \(-days) 天", Palette.danger, Palette.dangerSoft)
         case .soon: ("剩 \(days) 天", Palette.warning, Palette.warningSoft)
         case .ok: ("剩 \(days) 天", Palette.text3, .clear)
         case .unknown: ("", .clear, .clear)
         }
+
         return HStack(spacing: 8) {
             Button {
                 guard !on else { return }
+
+                // 跨日通知可能晚于点击。只复核当前行，避免用前一天的状态发起切换。
+                if ProfileExpiry().row(for: profile).expiryStatus == .expired {
+                    profileReferenceDate = Date()
+                    return
+                }
+
                 model.selected = profile.id
                 model.chooseProfile(profile.id)
             } label: {
@@ -3865,27 +3987,51 @@ struct ContentView: View {
             .disabled(!enabled).opacity(enabled ? 1 : 0.55)
     }
 
+    /// 开关静态出口，重新开启时优先恢复上次选择。
+    /// - Parameter on: 是否启用静态 IP。
+    /// - Returns: 无，已连接时沿用现有切换流程。
     private func setUsingStatic(_ on: Bool) {
-        if on {
-            guard model.selected == nil else { return }
-            let configured = model.profiles.first(where: isConfigured)
-            let usable = model.profiles.filter { $0.expiryStatus != .expired }
-            let target = model.profiles.first { $0.id == lastProfileID } ?? configured ?? filtered.first { $0.expiryStatus != .expired } ?? usable.first ?? model.profiles.first
-            guard let target else { return }
-            model.selected = target.id
-            model.chooseProfile(target.id)
-        } else {
+        if !on {
             guard let current = model.selected else { return }
+
             lastProfileID = current
             model.selected = nil
             model.chooseProfile(nil)
+            return
         }
+
+        guard model.selected == nil else { return }
+
+        // 只有上次选择和运行出口都不存在时，才按当前筛选顺序和原始入库顺序依次回退。
+        let profiles = model.profiles
+        let target = profiles.first { $0.id == lastProfileID } ?? profiles.first(where: isConfigured) ?? defaultStaticProfile
+        guard let target else { return }
+
+        model.selected = target.id
+        model.chooseProfile(target.id)
     }
 
-    /// 逐个删除（后端一次只处理一个操作），任一失败即停止并保留错误信息。
-    private func purgeExpired(_ ids: [String]) {
-        guard let id = ids.first else { return }
-        model.call(["op": "delete", "id": id]) { ok in if ok { purgeExpired(Array(ids.dropFirst())) } }
+    /// 无历史选择可恢复时，先取可见的未过期记录，再从全库取值。
+    private var defaultStaticProfile: ExitProfile? {
+        let list = profileList(on: Date())
+
+        return list.rows.first { $0.expiryStatus != .expired }?.profile ?? list.firstUsable ?? model.profiles.first
+    }
+
+    /// 按确认时的清理顺序逐条删除静态 IP，任一失败即停止。
+    /// - Parameters:
+    ///   - ids: 用户确认时可删除的 ID 列表。
+    ///   - index: 本次要删除的位置，从零开始。
+    /// - Returns: 无，每次完成后由回调推进。
+    private func purgeExpired(_ ids: [String], index: Int = 0) {
+        guard index < ids.count else { return }
+
+        // 只在删除成功后推进下标，后端仍逐条处理，无需为每次回调复制剩余 ID。
+        model.call(["op": "delete", "id": ids[index]]) { ok in
+            if ok {
+                purgeExpired(ids, index: index + 1)
+            }
+        }
     }
 
     private func selectSubscription(_ item: Subscription) {
