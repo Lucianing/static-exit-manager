@@ -234,6 +234,8 @@ let autoPoolLimit = 256
 let autoGroupLimit = 90
 let autoMaxGroupsPerPool = 3
 let autoDelayThresholdMilliseconds = 100
+// 手动点击「重新检测」寻优时的早停阈值，不影响 100 ms 的健康分级边界。
+let autoFastestDelayThresholdMilliseconds = 20
 let autoRelayCapability = "auto_relay_select_v1"
 
 // 内置私网绕过基线（始终生效，让私网与企业 VPN 路由直接在内核态脱离 utun78）。

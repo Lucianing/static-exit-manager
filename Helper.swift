@@ -6,7 +6,7 @@ import SystemConfiguration
 // 完整状态和自动选点摘要使用同一组能力，避免两种回包给出不同的升级提示。
 private let networkCapabilities = [
     autoRelayCapability, networkRecoveryCapability, tunRouteExcludeCapability,
-    vpnGatewayCapability, relayOnlyTargetsCapability
+    vpnGatewayCapability, relayOnlyTargetsCapability, autoRelayManualFastestCapability
 ]
 
 /// 排除虚拟/非物理接口与无效地址后的物理 IPv4 网络快照。
@@ -128,9 +128,65 @@ private enum AutoRelayState: String {
 /// 单个候选池按需搜索的汇总结果。
 private enum PoolSearchResult {
     case acceptable(candidate: AutoRelayCandidate, delayMs: Int)
-    case bestSlow(candidate: AutoRelayCandidate, delayMs: Int)
+    case bestSlow(candidate: AutoRelayCandidate, delayMs: Int, incomplete: Bool)
     case allFailed
-    case incompleteUnknown
+    case incompleteUnknown(preferredExplicitlyFailed: Bool)
+}
+
+/// 手动重新检测最低延迟寻优的生命周期状态。
+private enum ManualReselectStatus: String {
+    case idle
+    case running
+    case switched
+    case kept
+    case fallbackKept = "fallback_kept"
+    case unavailable
+    case cancelled
+}
+
+/// 单池候选探测策略：区分常规按需搜索与手动重检最低延迟寻优。
+private struct PoolSearchPolicy {
+    let earlyStopDelayMs: Int
+    let initialBatchSize: Int
+    let adaptiveBatchSizing: Bool
+    let samePoolSwitchMarginMs: Int
+    let preferCurrentOnTie: Bool
+    let hardBudgetSeconds: TimeInterval?
+
+    static let standard = PoolSearchPolicy(
+        earlyStopDelayMs: autoDelayThresholdMilliseconds,
+        initialBatchSize: 1,
+        adaptiveBatchSizing: true,
+        samePoolSwitchMarginMs: 50,
+        preferCurrentOnTie: false,
+        hardBudgetSeconds: nil
+    )
+
+    static let manualFastest = PoolSearchPolicy(
+        earlyStopDelayMs: autoFastestDelayThresholdMilliseconds,
+        initialBatchSize: nodeDelayConcurrency,
+        adaptiveBatchSizing: false,
+        samePoolSwitchMarginMs: 0,
+        preferCurrentOnTie: true,
+        hardBudgetSeconds: 100.0
+    )
+}
+
+/// 主备两级候选池按顺序搜索后的汇总结果。
+private struct TwoPoolSearchOutcome {
+    var winner: (candidate: AutoRelayCandidate, delayMs: Int)?
+    var incomplete = false
+    var allCandidatesFailed = false
+    var endedUnknown = false
+    var preferredExplicitlyFailed = false
+}
+
+/// 向内核应用目标候选节点的结果分类，供手动寻优精确写入收口状态。
+private enum CandidateApplyOutcome {
+    case switched
+    case kept
+    case writeFailedPreserved
+    case writeFailedUnknown
 }
 
 /// 统一物理链路恢复状态，与规格 4.1 协议枚举一致。
@@ -160,6 +216,9 @@ private struct AutoRelaySnapshot {
     var tunHealthy = false
     var hasPhysicalIPv4 = false
     var gateways = VPNGatewaySession()
+    var manualReselectSeq = 0
+    var manualReselectStatus: ManualReselectStatus = .idle
+    var manualReselectIncomplete = false
 
     /// 输出 `status` 与 `auto_relay_status` 共用的链路与自动选点摘要字段。
     /// - Returns: 不含控制密钥及节点凭据的运行状态字典。
@@ -178,6 +237,9 @@ private struct AutoRelaySnapshot {
             "config_generation": configGenerationID,
             "network_generation": networkGeneration,
             "selection_version": selectionVersion,
+            "manual_reselect_seq": manualReselectSeq,
+            "manual_reselect_status": manualReselectStatus.rawValue,
+            "manual_reselect_incomplete": manualReselectIncomplete,
             "link_state": linkState.rawValue,
             "tun_healthy": tunHealthy,
             "vpn_gateway_addresses": gateways.addresses,
@@ -285,6 +347,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     private var configGeneration = 0
     private var networkGeneration = 0
     private var selectionVersion = 0
+    private var manualReselectSeq = 0
+    private var manualReselectStatus: ManualReselectStatus = .idle
+    private var manualReselectIncomplete = false
     private var autoState: AutoRelayState = .inactive
     private var selectedCandidate: AutoRelayCandidate?
     private var activeDelayMs: Int?
@@ -333,7 +398,6 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
     private static let autoProbeHardWait: TimeInterval = 7.0
     private static let keepaliveInterval: TimeInterval = 60.0
     private static let logWarningCooldown: TimeInterval = 15.0
-    private static let samePoolSwitchMarginMs = 50
     private static let offlineDebounceInterval: TimeInterval = 0.5
     private static let onlineDebounceInterval: TimeInterval = 1.5
     private static let wakeDriftThreshold: TimeInterval = 5.0
@@ -471,6 +535,10 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 case "recheck_auto_relay":
                     guard Set(request.keys) == Set(["op"]) else { throw NetworkFailure.message("请求参数不受支持。") }
                     self.handleManualRecheck()
+                    value = self.autoRelayStatusResponse()
+                case "reselect_auto_relay":
+                    guard Set(request.keys) == Set(["op"]) else { throw NetworkFailure.message("请求参数不受支持。") }
+                    self.handleManualFastestReselect()
                     value = self.autoRelayStatusResponse()
                 case "api":
                     let path = request["path"] as? String ?? ""
@@ -788,7 +856,10 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             linkState: isRunning ? linkState : .inactive,
             tunHealthy: isRunning ? tunHealthy : false,
             hasPhysicalIPv4: hasPhysicalIPv4 ?? currentHasPhysicalIPv4(),
-            gateways: isRunning ? gateways : VPNGatewaySession()
+            gateways: isRunning ? gateways : VPNGatewaySession(),
+            manualReselectSeq: isAuto ? manualReselectSeq : 0,
+            manualReselectStatus: isAuto ? manualReselectStatus : .idle,
+            manualReselectIncomplete: isAuto ? manualReselectIncomplete : false
         )
     }
 
@@ -1010,6 +1081,11 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         cancelManualBackoffTimer()
         searchInProgress = false
         singleRecheckInProgress = false
+        // 在途手动寻优被切网、冲突或停止打断时显式标记取消，供轮询方立刻终止等待。
+        if manualReselectStatus == .running {
+            manualReselectStatus = .cancelled
+            manualReselectIncomplete = false
+        }
     }
 
     /// 取消当前代次的全部探测、日志流与定时任务，并递增配置代次防止旧任务回写。
@@ -1038,6 +1114,9 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             selectedCandidate = nil
             activeDelayMs = nil
             selectionVersion = 0
+            manualReselectSeq = 0
+            manualReselectStatus = .idle
+            manualReselectIncomplete = false
             networkConfirmedOnCurrentGen = false
             tunHealthy = false
             linkState = .inactive
@@ -1182,6 +1261,10 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         activeSearchCancel = nil
         searchInProgress = false
         singleRecheckInProgress = false
+        if manualReselectStatus == .running {
+            manualReselectStatus = .cancelled
+            manualReselectIncomplete = false
+        }
 
         do {
             _ = try api("/configs?force=true", body: ["path": activePath])
@@ -1820,6 +1903,68 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         )
     }
 
+    /// 受理用户手动点击「重新检测」触发的最低延迟寻优：按主机场优先 16 并发全量搜索并在 ≤ 20 ms 时早停。
+    private func handleManualFastestReselect() {
+        guard child > 0,
+              let plan = activePlan,
+              currentHasPhysicalIPv4(),
+              linkState == .ready,
+              tunHealthy else {
+            return
+        }
+
+        // 同代次手动寻优已在途时直接复用当前序号，避免并发重复扫池。
+        if manualReselectStatus == .running && searchInProgress {
+            return
+        }
+
+        // 抢占在途普通探测、单点复测与退避任务；主动点击不受 15 秒日志告警冷却限制。
+        activeSearchCancel?.cancelAll()
+        activeSearchCancel = nil
+        cancelKeepaliveTimer()
+        cancelBackoffTimer()
+        searchInProgress = false
+        singleRecheckInProgress = false
+
+        // 控制写入结果待同步时先核实内核当前选择，回读失败则保留现状不中断连接。
+        if needsControlSync && !syncSelectionIfNeeded(plan: plan) {
+            manualReselectSeq += 1
+            manualReselectStatus = .fallbackKept
+            manualReselectIncomplete = false
+            syncSnapshot()
+            return
+        }
+
+        let previousCandidate = selectedCandidate
+        let previousState = autoState
+        let previousDelayMs = activeDelayMs
+        let hadHealthyPrevious = previousCandidate != nil && (previousState == .ready || previousState == .degraded)
+
+        // 已有健康节点时保留当前转发与界面展示，仅在原本无可用节点时进入 probing。
+        if !hadHealthyPrevious {
+            resetUnavailableBackoffState()
+            autoState = .probing
+            activeDelayMs = nil
+        }
+
+        manualReselectSeq += 1
+        let seq = manualReselectSeq
+        manualReselectStatus = .running
+        manualReselectIncomplete = false
+        syncSnapshot()
+
+        launchManualFastestSearch(
+            plan: plan,
+            configGen: configGeneration,
+            netGen: networkGeneration,
+            reselectSeq: seq,
+            previousCandidate: previousCandidate,
+            previousState: previousState,
+            previousDelayMs: previousDelayMs,
+            hadHealthyPrevious: hadHealthyPrevious
+        )
+    }
+
     /// 校验新加载的自动配置在 Mihomo 中处于预期拓扑且外层默认为 REJECT 阻断。
     private func ensureDefaultRejectBlocked(plan: AutoRelayPlan) throws {
         let secret = controllerSecret
@@ -2201,6 +2346,93 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         }
     }
 
+    /// 按主机场优先顺序依次搜索主池与（仅主池全明确失败时的）备用池。
+    /// - Parameters:
+    ///   - plan: 当前配置代次的自动选点拓扑。
+    ///   - currentCandidate: 当前已确认的活动候选。
+    ///   - preFailedInternalName: 本轮开始前已明确判死的节点内部名。
+    ///   - secret: 内核控制令牌。
+    ///   - socket: 内核私有 Unix 套接字路径。
+    ///   - searchCancel: 本轮整次搜索的取消组。
+    ///   - policy: 并发度、早停阈值、切换门槛与并列规则。
+    ///   - deadline: 可选的单调时钟硬截止时间（`systemUptime`）。
+    /// - Returns: 主备两级搜索的汇总结果。
+    private func searchPrimaryThenBackup(
+        plan: AutoRelayPlan,
+        currentCandidate: AutoRelayCandidate?,
+        preFailedInternalName: String?,
+        secret: String,
+        socket: String,
+        searchCancel: CancellableProcessGroup,
+        policy: PoolSearchPolicy = .standard,
+        deadline: TimeInterval? = nil
+    ) -> TwoPoolSearchOutcome {
+        var result = TwoPoolSearchOutcome()
+        let primaryFocus = (currentCandidate?.isBackup == false && currentCandidate?.internalName != preFailedInternalName)
+            ? currentCandidate
+            : nil
+        let primaryOutcome = searchPool(
+            plan.primaryCandidates,
+            preferredFirst: primaryFocus,
+            preFailedInternalName: preFailedInternalName,
+            secret: secret,
+            socket: socket,
+            searchCancel: searchCancel,
+            policy: policy,
+            deadline: deadline
+        )
+
+        switch primaryOutcome {
+        case .acceptable(let candidate, let delay):
+            result.winner = (candidate, delay)
+            return result
+        case .bestSlow(let candidate, let delay, let incomplete):
+            result.winner = (candidate, delay)
+            result.incomplete = incomplete
+            return result
+        case .incompleteUnknown(let failed):
+            result.endedUnknown = true
+            result.preferredExplicitlyFailed = failed
+            return result
+        case .allFailed:
+            // 主池全部候选明确返回 503/504 后，才按同策略搜索备用池。
+            if primaryFocus != nil {
+                result.preferredExplicitlyFailed = true
+            }
+        }
+
+        let backupFocus = (currentCandidate?.isBackup == true && currentCandidate?.internalName != preFailedInternalName)
+            ? currentCandidate
+            : nil
+        let backupOutcome = searchPool(
+            plan.backupCandidates,
+            preferredFirst: backupFocus,
+            preFailedInternalName: preFailedInternalName,
+            secret: secret,
+            socket: socket,
+            searchCancel: searchCancel,
+            policy: policy,
+            deadline: deadline
+        )
+
+        switch backupOutcome {
+        case .acceptable(let candidate, let delay):
+            result.winner = (candidate, delay)
+        case .bestSlow(let candidate, let delay, let incomplete):
+            result.winner = (candidate, delay)
+            result.incomplete = incomplete
+        case .allFailed:
+            result.allCandidatesFailed = true
+        case .incompleteUnknown(let failed):
+            result.endedUnknown = true
+            if backupFocus != nil {
+                result.preferredExplicitlyFailed = failed
+            }
+        }
+
+        return result
+    }
+
     /// 启动一次主机场优先的异步按需搜索，在确认目标前不改动内核当前选择。
     private func launchPoolSearch(
         plan: AutoRelayPlan,
@@ -2223,53 +2455,14 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
 
-            let primaryFocus = (currentCandidate?.isBackup == false && currentCandidate?.internalName != preFailedInternalName)
-                ? currentCandidate
-                : nil
-            let primaryOutcome = self.searchPool(
-                plan.primaryCandidates,
-                preferredFirst: primaryFocus,
+            let outcome = self.searchPrimaryThenBackup(
+                plan: plan,
+                currentCandidate: currentCandidate,
                 preFailedInternalName: preFailedInternalName,
                 secret: secret,
                 socket: socket,
                 searchCancel: searchCancel
             )
-
-            var finalChoice: (candidate: AutoRelayCandidate, delayMs: Int)?
-            var allCandidatesFailed = false
-            var endedUnknown = false
-
-            switch primaryOutcome {
-            case .acceptable(let candidate, let delay):
-                finalChoice = (candidate, delay)
-            case .bestSlow(let candidate, let delay):
-                finalChoice = (candidate, delay)
-            case .incompleteUnknown:
-                endedUnknown = true
-            case .allFailed:
-                // 主池全部候选明确返回 503/504 后，才按相同早停规则搜索备用池。
-                let backupFocus = (currentCandidate?.isBackup == true && currentCandidate?.internalName != preFailedInternalName)
-                    ? currentCandidate
-                    : nil
-                let backupOutcome = self.searchPool(
-                    plan.backupCandidates,
-                    preferredFirst: backupFocus,
-                    preFailedInternalName: preFailedInternalName,
-                    secret: secret,
-                    socket: socket,
-                    searchCancel: searchCancel
-                )
-                switch backupOutcome {
-                case .acceptable(let candidate, let delay):
-                    finalChoice = (candidate, delay)
-                case .bestSlow(let candidate, let delay):
-                    finalChoice = (candidate, delay)
-                case .allFailed:
-                    allCandidatesFailed = true
-                case .incompleteUnknown:
-                    endedUnknown = true
-                }
-            }
 
             self.queue.async {
                 guard self.child > 0,
@@ -2287,7 +2480,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     return
                 }
 
-                if let winner = finalChoice {
+                if let winner = outcome.winner {
                     self.applySelectedCandidate(
                         winner.candidate,
                         delayMs: winner.delayMs,
@@ -2298,7 +2491,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     return
                 }
 
-                if allCandidatesFailed {
+                if outcome.allCandidatesFailed {
                     // 搜索返回全败后若已离线，放弃切换 REJECT，避免把无网误记为节点全失效。
                     guard self.currentHasPhysicalIPv4() else {
                         return
@@ -2308,7 +2501,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     return
                 }
 
-                if endedUnknown {
+                if outcome.endedUnknown {
                     // 暴露 unknown 供首次启动回滚，同时按短退避重探，防止非等待回滚永久停在 REJECT。
                     self.autoState = .unknown
                     if !self.networkConfirmedOnCurrentGen && self.currentHasPhysicalIPv4() {
@@ -2321,29 +2514,215 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
         }
     }
 
-    /// 按 `1 → 4 →（整批全败升至）16` 并发探测单池候选，100 ms 早停并处理同池 50 ms 切换差。
+    /// 启动一次用户手动触发的主机场优先最低延迟寻优，异常或硬预算耗尽时保留原可用节点不中断连接。
+    /// - Parameters:
+    ///   - plan: 当前配置代次的自动选点拓扑。
+    ///   - configGen: 当前配置代次编号。
+    ///   - netGen: 当前物理网络代次编号。
+    ///   - reselectSeq: 本轮手动寻优的递增序号。
+    ///   - previousCandidate: 启动寻优前已确认的活动候选。
+    ///   - previousState: 启动寻优前的自动选点状态。
+    ///   - previousDelayMs: 启动寻优前的活动节点延迟。
+    ///   - hadHealthyPrevious: 启动前是否已持有 `ready` 或 `degraded` 健康节点。
+    private func launchManualFastestSearch(
+        plan: AutoRelayPlan,
+        configGen: Int,
+        netGen: Int,
+        reselectSeq: Int,
+        previousCandidate: AutoRelayCandidate?,
+        previousState: AutoRelayState,
+        previousDelayMs: Int?,
+        hadHealthyPrevious: Bool
+    ) {
+        let searchCancel = CancellableProcessGroup()
+        activeSearchCancel = searchCancel
+        searchInProgress = true
+
+        let secret = controllerSecret
+        let socket = runtime.appendingPathComponent("controller.sock").path
+        let policy = PoolSearchPolicy.manualFastest
+        let deadline = policy.hardBudgetSeconds.map { ProcessInfo.processInfo.systemUptime + $0 }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+
+            let outcome = self.searchPrimaryThenBackup(
+                plan: plan,
+                currentCandidate: previousCandidate,
+                preFailedInternalName: nil,
+                secret: secret,
+                socket: socket,
+                searchCancel: searchCancel,
+                policy: policy,
+                deadline: deadline
+            )
+
+            self.queue.async {
+                guard self.child > 0,
+                      self.configGeneration == configGen,
+                      self.networkGeneration == netGen,
+                      self.activePlan == plan,
+                      self.manualReselectSeq == reselectSeq,
+                      self.activeSearchCancel === searchCancel else {
+                    return
+                }
+
+                self.searchInProgress = false
+                self.activeSearchCancel = nil
+
+                guard self.linkState != .tunConflict, self.linkState != .offline else {
+                    if self.manualReselectStatus == .running {
+                        self.manualReselectStatus = .cancelled
+                        self.manualReselectIncomplete = false
+                        self.syncSnapshot()
+                    }
+                    return
+                }
+
+                if let winner = outcome.winner {
+                    // 在 applySelectedCandidate 的同一次 syncSnapshot 前写入终态，避免读快照出现中间态。
+                    self.applySelectedCandidate(
+                        winner.candidate,
+                        delayMs: winner.delayMs,
+                        plan: plan,
+                        configGen: configGen,
+                        netGen: netGen,
+                        preserveHealthyOnPreflightFailure: hadHealthyPrevious
+                    ) { applyOutcome in
+                        switch applyOutcome {
+                        case .switched:
+                            self.manualReselectStatus = .switched
+                            self.manualReselectIncomplete = outcome.incomplete
+                        case .kept:
+                            self.manualReselectStatus = .kept
+                            self.manualReselectIncomplete = outcome.incomplete
+                        case .writeFailedPreserved, .writeFailedUnknown:
+                            self.manualReselectStatus = .fallbackKept
+                            self.manualReselectIncomplete = false
+                        }
+                    }
+                    if self.manualReselectStatus == .running {
+                        self.manualReselectStatus = .cancelled
+                        self.manualReselectIncomplete = false
+                        self.syncSnapshot()
+                    }
+                    return
+                }
+
+                if outcome.allCandidatesFailed {
+                    let blocked = self.applyRejectBlock(plan: plan, configGen: configGen, netGen: netGen) { didBlock in
+                        self.manualReselectStatus = didBlock ? .unavailable : .fallbackKept
+                        self.manualReselectIncomplete = false
+                    }
+                    // 防抖窗口内物理 IPv4 刚掉线会使前置门控跳过回调，需取消本轮并恢复保活/短退避定时器避免卡在 running 或孤立 probing。
+                    if !blocked && self.manualReselectStatus == .running {
+                        if self.autoState == .probing {
+                            self.autoState = .unknown
+                            self.scheduleUnknownRetry(configGen: configGen, netGen: netGen)
+                        } else if hadHealthyPrevious {
+                            self.scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+                        }
+                        self.manualReselectStatus = .cancelled
+                        self.manualReselectIncomplete = false
+                        self.syncSnapshot()
+                    }
+                    return
+                }
+
+                if outcome.endedUnknown {
+                    // 寻优期间无可靠可用结果时绝不切 REJECT；原节点健康且未明确失败时完整保留原线路。
+                    if hadHealthyPrevious && !outcome.preferredExplicitlyFailed, let previousCandidate {
+                        self.selectedCandidate = previousCandidate
+                        self.autoState = previousState
+                        self.activeDelayMs = previousDelayMs
+                        self.manualReselectStatus = .fallbackKept
+                        self.manualReselectIncomplete = false
+                        self.syncSnapshot()
+                        self.scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+                        return
+                    }
+
+                    self.autoState = .unknown
+                    if !self.networkConfirmedOnCurrentGen && self.currentHasPhysicalIPv4() {
+                        self.linkState = .waiting
+                    }
+                    self.manualReselectStatus = .fallbackKept
+                    self.manualReselectIncomplete = false
+                    self.syncSnapshot()
+                    self.scheduleUnknownRetry(configGen: configGen, netGen: netGen)
+                }
+            }
+        }
+    }
+
+    /// 比较新候选是否优于当前已记录候选：延迟更低优先，并列时按策略优先保留当前节点或取顺序更前者。
+    /// - Parameters:
+    ///   - candidate: 新测出延迟的候选节点。
+    ///   - delay: 新候选本次探测延迟（毫秒）。
+    ///   - currentBest: 已记录的最优候选及延迟。
+    ///   - preferredFirst: 属于本池的当前活动节点。
+    ///   - preferCurrentOnTie: 同延迟时是否优先保留 `preferredFirst`。
+    /// - Returns: 新候选更优时为 true。
+    private func isBetterAutoCandidate(
+        _ candidate: AutoRelayCandidate,
+        delay: Int,
+        than currentBest: (candidate: AutoRelayCandidate, delayMs: Int)?,
+        preferredFirst: AutoRelayCandidate?,
+        preferCurrentOnTie: Bool
+    ) -> Bool {
+        guard let currentBest else {
+            return true
+        }
+
+        if delay != currentBest.delayMs {
+            return delay < currentBest.delayMs
+        }
+
+        if preferCurrentOnTie, let preferredFirst {
+            if candidate == preferredFirst {
+                return true
+            }
+
+            if currentBest.candidate == preferredFirst {
+                return false
+            }
+        }
+
+        return candidate.order < currentBest.candidate.order
+    }
+
+    /// 按给定策略并发探测单池候选，支持常规按需早停与手动 16 并发 20 ms 早停及硬预算收口。
+    /// - Parameters:
+    ///   - candidates: 本池待测候选列表（按订阅顺序）。
+    ///   - preferredFirst: 属于本池且未判死的当前活动节点，排在探测首位。
+    ///   - preFailedInternalName: 本轮开始前已明确判死的节点内部名。
+    ///   - secret: 内核控制令牌。
+    ///   - socket: 内核私有 Unix 套接字路径。
+    ///   - searchCancel: 本轮整次搜索的取消组。
+    ///   - policy: 并发度、早停阈值、切换门槛与并列规则。
+    ///   - deadline: 可选的单调时钟硬截止时间（`systemUptime`）。
+    /// - Returns: 本池搜索收敛结果。
     private func searchPool(
         _ candidates: [AutoRelayCandidate],
         preferredFirst: AutoRelayCandidate?,
         preFailedInternalName: String?,
         secret: String,
         socket: String,
-        searchCancel: CancellableProcessGroup
+        searchCancel: CancellableProcessGroup,
+        policy: PoolSearchPolicy = .standard,
+        deadline: TimeInterval? = nil
     ) -> PoolSearchResult {
         if candidates.isEmpty {
             return .allFailed
         }
 
-        // 若当前活动节点属于本池且未判死，先单独探活它以便达标时单请求确认并取得同池 50 ms 比较基准。
+        // 当前活动节点属于本池且未判死时排在首位，便于第一时间拿到其实时延迟基准。
         var ordered: [AutoRelayCandidate] = []
         if let preferredFirst, candidates.contains(preferredFirst) {
             ordered.append(preferredFirst)
         }
         for candidate in candidates {
-            if candidate.internalName == preFailedInternalName {
-                continue
-            }
-            if candidate == preferredFirst {
+            if candidate.internalName == preFailedInternalName || candidate == preferredFirst {
                 continue
             }
             ordered.append(candidate)
@@ -2355,14 +2734,21 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
 
         var index = 0
         var batchNumber = 0
-        var nextBatchSize = 1
+        var nextBatchSize = policy.initialBatchSize
         var bestSlow: (candidate: AutoRelayCandidate, delayMs: Int)?
         var preferredDelayMs: Int?
+        var preferredExplicitlyFailed = false
         var sawUnknown = false
+        var deadlineReached = false
 
         while index < ordered.count {
             if searchCancel.isCancelled || !currentHasPhysicalIPv4() {
-                return .incompleteUnknown
+                return .incompleteUnknown(preferredExplicitlyFailed: preferredExplicitlyFailed)
+            }
+
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
+                deadlineReached = true
+                break
             }
 
             let size = min(nextBatchSize, ordered.count - index)
@@ -2371,6 +2757,22 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             batchNumber += 1
 
             let batchCancel = CancellableProcessGroup()
+            var deadlineTimer: DispatchSourceTimer?
+            if let deadline {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 {
+                    deadlineReached = true
+                    break
+                }
+
+                // 使用独立定时器队列在硬预算到期时取消本批 curl，早停后取消可立即释放闭包引用。
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                timer.schedule(deadline: .now() + remaining)
+                timer.setEventHandler { batchCancel.cancelAll() }
+                timer.resume()
+                deadlineTimer = timer
+            }
+
             let collector = BatchProbeCollector(count: batch.count)
             let group = DispatchGroup()
 
@@ -2385,15 +2787,16 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                         groups: [searchCancel, batchCancel]
                     )
                     collector.set(outcome, at: offset)
-                    if case .ok(let delay) = outcome, delay <= autoDelayThresholdMilliseconds {
+                    if case .ok(let delay) = outcome, delay <= policy.earlyStopDelayMs {
                         batchCancel.cancelAll()
                     }
                 }
             }
             group.wait()
+            deadlineTimer?.cancel()
 
             if searchCancel.isCancelled || !currentHasPhysicalIPv4() {
-                return .incompleteUnknown
+                return .incompleteUnknown(preferredExplicitlyFailed: preferredExplicitlyFailed)
             }
 
             let outcomes = collector.snapshot()
@@ -2408,21 +2811,33 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                         preferredDelayMs = delay
                     }
 
-                    if delay <= autoDelayThresholdMilliseconds {
-                        if bestAcceptable == nil || delay < bestAcceptable!.delayMs
-                            || (delay == bestAcceptable!.delayMs && candidate.order < bestAcceptable!.candidate.order) {
+                    if delay <= policy.earlyStopDelayMs {
+                        if isBetterAutoCandidate(
+                            candidate,
+                            delay: delay,
+                            than: bestAcceptable,
+                            preferredFirst: preferredFirst,
+                            preferCurrentOnTie: policy.preferCurrentOnTie
+                        ) {
                             bestAcceptable = (candidate, delay)
                         }
                         continue
                     }
 
-                    if bestSlow == nil || delay < bestSlow!.delayMs
-                        || (delay == bestSlow!.delayMs && candidate.order < bestSlow!.candidate.order) {
+                    if isBetterAutoCandidate(
+                        candidate,
+                        delay: delay,
+                        than: bestSlow,
+                        preferredFirst: preferredFirst,
+                        preferCurrentOnTie: policy.preferCurrentOnTie
+                    ) {
                         bestSlow = (candidate, delay)
                     }
 
                 case .failed:
-                    break
+                    if candidate == preferredFirst {
+                        preferredExplicitlyFailed = true
+                    }
 
                 case .unknown:
                     batchAllExplicitFailed = false
@@ -2431,46 +2846,74 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             }
 
             if let acceptable = bestAcceptable {
-                // Batch 1 为单测 preferredFirst，能进入后续批次说明其未达 100 ms，命中达标候选直接采用。
                 return .acceptable(candidate: acceptable.candidate, delayMs: acceptable.delayMs)
             }
 
-            // 首轮固定从 1 升至 4；4/16 批次全明确失败（503/504）升至 16，否则保持或回落 4 并发。
-            nextBatchSize = (batchNumber > 1 && batchAllExplicitFailed) ? 16 : 4
+            if let deadline, ProcessInfo.processInfo.systemUptime >= deadline {
+                deadlineReached = true
+                break
+            }
+
+            if policy.adaptiveBatchSizing {
+                // 常规模式首轮从 1 升至 4；4/16 批次全明确失败（503/504）升至 16，否则保持或回落 4 并发。
+                nextBatchSize = (batchNumber > 1 && batchAllExplicitFailed) ? 16 : 4
+            }
         }
 
         if let slow = bestSlow {
-            // 同池健康节点均 > 100 ms 时，仅当新候选至少快 50 ms 才切换，避免小幅抖动频繁换线。
-            if let current = preferredFirst, let currentDelay = preferredDelayMs, current != slow.candidate {
-                if (currentDelay - slow.delayMs) < Self.samePoolSwitchMarginMs {
-                    return .bestSlow(candidate: current, delayMs: currentDelay)
+            let incomplete = sawUnknown || deadlineReached
+            // 仅在配置了同池切换门槛时避免小幅抖动频繁换线；手动寻优门槛为 0，只要更低即切。
+            if policy.samePoolSwitchMarginMs > 0,
+               let current = preferredFirst,
+               let currentDelay = preferredDelayMs,
+               current != slow.candidate {
+                if (currentDelay - slow.delayMs) < policy.samePoolSwitchMarginMs {
+                    return .bestSlow(candidate: current, delayMs: currentDelay, incomplete: incomplete)
                 }
             }
 
-            return .bestSlow(candidate: slow.candidate, delayMs: slow.delayMs)
+            return .bestSlow(candidate: slow.candidate, delayMs: slow.delayMs, incomplete: incomplete)
         }
 
-        return sawUnknown ? .incompleteUnknown : .allFailed
+        // 硬预算提前终止时存在未测候选，不能按全明确失败处理，须走 unknown 保留原节点。
+        if sawUnknown || deadlineReached {
+            return .incompleteUnknown(preferredExplicitlyFailed: preferredExplicitlyFailed)
+        }
+
+        return .allFailed
     }
 
     /// 遵循先内层后外层及回读确认顺序切换目标节点，确认成功后更新摘要并启动 60 秒保活。
+    /// - Parameters:
+    ///   - target: 本轮选中的目标候选节点。
+    ///   - delayMs: 目标节点本次探测延迟（毫秒）。
+    ///   - plan: 当前配置代次的自动选点拓扑。
+    ///   - configGen: 当前配置代次编号。
+    ///   - netGen: 当前物理网络代次编号。
+    ///   - preserveHealthyOnPreflightFailure: 为真且在首次内核写入前即读失败时，保留原健康状态不置 `unknown`。
+    ///   - onBeforeSync: 可选回调，在写入最终快照前同步更新调用方关联状态。
+    /// - Returns: 本次应用是实际切换、保持原节点还是写入异常。
+    @discardableResult
     private func applySelectedCandidate(
         _ target: AutoRelayCandidate,
         delayMs: Int,
         plan: AutoRelayPlan,
         configGen: Int,
-        netGen: Int
-    ) {
+        netGen: Int,
+        preserveHealthyOnPreflightFailure: Bool = false,
+        onBeforeSync: ((CandidateApplyOutcome) -> Void)? = nil
+    ) -> CandidateApplyOutcome {
         guard child > 0,
               configGeneration == configGen,
               networkGeneration == netGen,
               linkState != .tunConflict,
               activePlan == plan else {
-            return
+            return .writeFailedPreserved
         }
 
         let secret = controllerSecret
         let socket = runtime.appendingPathComponent("controller.sock").path
+        var didMutateCore = false
 
         do {
             let before = try fetchCoreProxies(secret: secret, socket: socket)
@@ -2483,11 +2926,13 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             if outerBefore == target.groupName {
                 // 同子组换节点只改该子组，已选中时省略写入。
                 if targetInnerBefore != target.internalName {
+                    didMutateCore = true
                     try putCoreProxySelection(group: target.groupName, target: target.internalName, plan: plan, secret: secret, socket: socket)
                 }
             } else {
                 // 跨子组或从 REJECT 恢复时先预选目标子组并回读确认，再切外层。
                 if targetInnerBefore != target.internalName {
+                    didMutateCore = true
                     try putCoreProxySelection(group: target.groupName, target: target.internalName, plan: plan, secret: secret, socket: socket)
                     let mid = try fetchCoreProxies(secret: secret, socket: socket)
                     try validateCoreTopology(proxies: mid, plan: plan)
@@ -2496,11 +2941,15 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                     }
                 }
 
+                didMutateCore = true
                 try putCoreProxySelection(group: plan.outerGroupName, target: target.groupName, plan: plan, secret: secret, socket: socket)
             }
 
-            let after = try fetchCoreProxies(secret: secret, socket: socket)
-            try validateCoreTopology(proxies: after, plan: plan)
+            // 仅在发过 PUT 后再回读核验；未改内核时直接沿用前置已校验快照。
+            let after = didMutateCore ? try fetchCoreProxies(secret: secret, socket: socket) : before
+            if didMutateCore {
+                try validateCoreTopology(proxies: after, plan: plan)
+            }
 
             guard after[plan.outerGroupName]?["now"] as? String == target.groupName,
                   after[target.groupName]?["now"] as? String == target.internalName else {
@@ -2512,6 +2961,7 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 selectionVersion += 1
             }
 
+            let outcome: CandidateApplyOutcome = pathChanged ? .switched : .kept
             selectedCandidate = target
             activeDelayMs = delayMs
             autoState = delayMs <= autoDelayThresholdMilliseconds ? .ready : .degraded
@@ -2522,29 +2972,56 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             needsControlSync = false
             unknownRetryStep = 0
             resetUnavailableBackoffState()
+            onBeforeSync?(outcome)
             syncSnapshot()
             scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+            return outcome
         } catch {
+            // 尚未发出任何 PUT 且调用方要求保留原健康节点时，直接维持当前节点与保活计时。
+            if !didMutateCore,
+               preserveHealthyOnPreflightFailure,
+               selectedCandidate != nil,
+               (autoState == .ready || autoState == .degraded) {
+                onBeforeSync?(.writeFailedPreserved)
+                syncSnapshot()
+                scheduleKeepaliveTimer(configGen: configGen, netGen: netGen)
+                return .writeFailedPreserved
+            }
+
             // 写入超时可能已在内核生效，标记待同步并暴露 unknown，下一轮按短退避先读取真实状态。
             autoState = .unknown
             if !networkConfirmedOnCurrentGen {
                 linkState = .waiting
             }
             needsControlSync = true
+            onBeforeSync?(.writeFailedUnknown)
             syncSnapshot()
             scheduleUnknownRetry(configGen: configGen, netGen: netGen)
+            return .writeFailedUnknown
         }
     }
 
     /// 全部候选明确失败后将外层切至 REJECT 并回读确认，然后进入退避恢复周期。
-    private func applyRejectBlock(plan: AutoRelayPlan, configGen: Int, netGen: Int) {
+    /// - Parameters:
+    ///   - plan: 当前配置代次的自动选点拓扑。
+    ///   - configGen: 当前配置代次编号。
+    ///   - netGen: 当前物理网络代次编号。
+    ///   - onBeforeSync: 可选回调，在写入最终快照前同步更新调用方关联状态。
+    /// - Returns: 已成功切换并回读确认 REJECT 时为 true，写入或回读异常时为 false。
+    @discardableResult
+    private func applyRejectBlock(
+        plan: AutoRelayPlan,
+        configGen: Int,
+        netGen: Int,
+        onBeforeSync: ((Bool) -> Void)? = nil
+    ) -> Bool {
         guard child > 0,
               configGeneration == configGen,
               networkGeneration == netGen,
               linkState != .tunConflict,
               activePlan == plan,
               currentHasPhysicalIPv4() else {
-            return
+            return false
         }
 
         let secret = controllerSecret
@@ -2581,8 +3058,10 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
             unknownRetryStep = 0
             resetUnavailableBackoffState()
             cancelKeepaliveTimer()
+            onBeforeSync?(true)
             syncSnapshot()
             scheduleUnavailableBackoff(configGen: configGen, netGen: netGen)
+            return true
         } catch {
             // 阻断写入失败绝不声称 unavailable，暴露 unknown 待下一轮短退避复核。
             autoState = .unknown
@@ -2590,8 +3069,10 @@ final class NetworkService: NSObject, StaticExitNetworkProtocol, NSXPCListenerDe
                 linkState = .waiting
             }
             needsControlSync = true
+            onBeforeSync?(false)
             syncSnapshot()
             scheduleUnknownRetry(configGen: configGen, netGen: netGen)
+            return false
         }
     }
 

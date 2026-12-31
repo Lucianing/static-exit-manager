@@ -896,7 +896,7 @@ struct VerifiedExitKey: Equatable {
     /// - Returns: 节点选择器的悬停提示。
     func nodeDelayHelp(_ name: String) -> String {
         if name == Self.autoRelayValue {
-            return "主机场优先，单次探测超时 5 秒，延迟不高于 100 ms 时立即采用。主机场全部确认失效后按顺序查找备用节点。稳定期每 60 秒只检查当前节点，遇到拨号告警时复测。全部失效后阻断代理并按退避策略恢复。切换节点时默认静态出口不变，仅走中转的连接可能使用新的机场 IP。"
+            return "主机场优先，单次探测超时 5 秒，延迟不高于 100 ms 时立即采用；手动点击「重新检测」时按主机场优先重测并切至延迟最低节点（不高于 20 ms 提前停止）。主机场全部确认失效后按顺序查找备用节点。稳定期每 60 秒只检查当前节点，遇到拨号告警时复测。全部失效后阻断代理并按退避策略恢复。切换节点时默认静态出口不变，仅走中转的连接可能使用新的机场 IP。"
         }
 
         guard let delay = nodeDelays[name] else { return "尚未测速；应用打开期间每 10 分钟自动测速。" }
@@ -1156,7 +1156,8 @@ struct VerifiedExitKey: Equatable {
             "add_subscription": "正在下载订阅…", "import_subscription": "正在导入订阅…",
             "update_subscription": "正在更新订阅…", "delete_subscription": "正在删除订阅…"
         ]
-        activity = labels[op] ?? "正在处理…"
+        let reselectFastest = op == "verify" && request["reselect_fastest"] as? Bool == true && isRunningAutoRelay
+        activity = reselectFastest ? "正在筛选延迟最低节点并验证出口…" : (labels[op] ?? "正在处理…")
         let clearsExit = ["verify", "start", "stop", "switch", "select_subscription", "restore"].contains(op) || (["set_global_static", "set_whitelist"].contains(op) && running)
         if clearsExit {
             clearExitVerification()
@@ -1218,7 +1219,8 @@ struct VerifiedExitKey: Equatable {
                     reconcileSilentVerification()
                 }
                 reverifyIfCleared(clearsExit && op != "verify", preservedFailure: originalError)
-                flushPendingLinkStatusSync()
+                // verify 失败时仅拉齐积压的链路快照，不立即触发只查 TUN 的静默核验以免覆盖代理端口或网页报错。
+                flushPendingLinkStatusSync(allowSilentVerify: op != "verify")
                 return
             }
 
@@ -1453,14 +1455,15 @@ struct VerifiedExitKey: Equatable {
     }
 
     /// 消费 `busy` 或在途同步期间积压的链路快照补拉请求，避免错过后台 Darwin 唤醒。
-    private func flushPendingLinkStatusSync() {
+    /// - Parameter allowSilentVerify: 本次补拉完成后是否允许立即触发后台静默出口核验。
+    private func flushPendingLinkStatusSync(allowSilentVerify: Bool = true) {
         guard pendingLinkStatusSync, shouldSyncLinkStatus, !busy else {
             return
         }
 
         pendingLinkStatusSync = false
         Task { [weak self] in
-            await self?.syncLinkStatusOnce()
+            await self?.syncLinkStatusOnce(allowSilentVerify: allowSilentVerify)
         }
     }
 
@@ -1503,9 +1506,10 @@ struct VerifiedExitKey: Equatable {
     }
 
     /// 在后台读取一次 XPC 摘要（不门控 `sceneActive`，供 Darwin 唤醒在后台完成静默核验）。
+    /// - Parameter allowSilentVerify: 状态拉齐后是否立即评估并启动后台静默核验。
     /// - Returns: 本次实际发起 XPC 查询但服务返回失败时为 false；其余情况（成功或已记为待补拉）为 true。
     @discardableResult
-    private func syncLinkStatusOnce() async -> Bool {
+    private func syncLinkStatusOnce(allowSilentVerify: Bool = true) async -> Bool {
         guard shouldSyncLinkStatus else {
             return true
         }
@@ -1657,7 +1661,9 @@ struct VerifiedExitKey: Equatable {
             } else {
                 stopLatencySchedule()
             }
-            reconcileSilentVerification()
+            if allowSilentVerify {
+                reconcileSilentVerification()
+            }
         }
 
         return true
@@ -3166,7 +3172,7 @@ struct ContentView: View {
                 Spacer(minLength: 0)
                 HStack(spacing: 10) {
                     if model.running && model.stateKnown {
-                        Button("重新检测") { model.call(["op": "verify"]) }
+                        Button("重新检测") { model.call(["op": "verify", "reselect_fastest": true]) }
                             .buttonStyle(PanelButtonStyle(kind: .ghost, height: 44)).disabled(model.busy)
                     }
                     if !model.relay.isEmpty {

@@ -56,6 +56,7 @@ NETWORK_RECOVERY_CAPABILITY = 'network_recovery_v1'
 TUN_ROUTE_EXCLUDE_CAPABILITY = 'tun_route_exclude_v1'
 VPN_GATEWAY_CAPABILITY = 'vpn_gateway_v2'
 RELAY_ONLY_TARGETS_CAPABILITY = 'relay_only_targets_v1'
+AUTO_RELAY_MANUAL_FASTEST_CAPABILITY = 'auto_relay_manual_fastest_v1'
 VPN_GATEWAY_LIMIT = 8
 ROUTE_EXCLUDE_FILE = 'route-exclude.conf'
 ROUTE_EXCLUDE_MAX_BYTES = 64 * 1024
@@ -514,6 +515,7 @@ def set_sync_timezone(enabled, address=''):
     """
     preferences = settings()
     preferences['sync_timezone'] = bool(enabled)
+    preferences.pop('timezone_sync_pending_ip', None)
     put_json(DATA / 'settings.json', preferences)
     live_state = known_service_status()
     if not live_state.get('running'):
@@ -800,6 +802,16 @@ def service_supports_network_recovery(state):
     """
     capabilities = state.get('capabilities')
     return isinstance(capabilities, list) and NETWORK_RECOVERY_CAPABILITY in capabilities
+
+
+def service_supports_manual_fastest_reselect(state):
+    """判断服务状态是否声明手动重检最低延迟寻优能力。
+
+    :param state: 服务返回的状态或摘要字典。
+    :return: 声明 auto_relay_manual_fastest_v1 时为真。
+    """
+    capabilities = state.get('capabilities')
+    return isinstance(capabilities, list) and AUTO_RELAY_MANUAL_FASTEST_CAPABILITY in capabilities
 
 
 def service_link_ready(state, auto_mode):
@@ -3261,6 +3273,7 @@ def transaction(config, next_settings, expected='', commit=None, rollback_commit
         next_settings = copy.deepcopy(next_settings)
         next_settings['last_verified_ip'] = actual
         next_settings['verified_at'] = now()
+        next_settings.pop('timezone_sync_pending_ip', None)
 
         if auto_mode:
             next_settings.update({'verified_' + key: value for key, value in verified.items()})
@@ -4292,18 +4305,15 @@ def status(state=None):
             'recovery_needed': (DATA / 'pending.json').exists(), 'state_known': state.get('state_known', True), 'service_error': state.get('service_error', '')}
 
 
-def verify():
-    """重新实测出口与 TUN 路径。
+def raise_if_link_unavailable(state, supports_recovery, *, trigger_waiting_recheck=False, check_tun_field=False):
+    """按服务链路与 TUN 健康态抛出对应恢复提示，供手动重检各阶段共用。
 
-    :return: 同一线路的实测 IP、时间及代次/自动选点版本。
+    :param state: 服务返回的状态或只读摘要字典。
+    :param supports_recovery: 服务是否声明网络恢复能力。
+    :param trigger_waiting_recheck: 处于 `waiting` 态时是否同时通知服务触发重探。
+    :param check_tun_field: 为真时检查完整状态的 `tun` 字段，否则在具备恢复能力时检查 `tun_healthy`。
     """
-    live_state = service_status()
-    if not live_state.get('running'):
-        raise RuntimeError('独立服务尚未启动，请先启动后检测出口。')
-
-    # 恢复期间 tun 可能短暂为假，先按 link_state 给出恢复提示而非误报其他 VPN 冲突。
-    supports_recovery = service_supports_network_recovery(live_state)
-    link_state = str(live_state.get('link_state') or '') if supports_recovery else ''
+    link_state = str(state.get('link_state') or '') if supports_recovery else ''
     if link_state == 'offline':
         raise RuntimeError('当前无可用物理网络，连上网络后将自动恢复连接。')
 
@@ -4311,28 +4321,190 @@ def verify():
         raise RuntimeError('网络切换中，正在自动恢复连接，请稍候。')
 
     if link_state == 'waiting':
-        notify_recheck_auto_relay()
-        raise RuntimeError('当前网络暂不可通，已触发重探，网络通畅后将自动恢复。')
+        if trigger_waiting_recheck:
+            notify_recheck_auto_relay()
+            raise RuntimeError('当前网络暂不可通，已触发重探，网络通畅后将自动恢复。')
 
-    if link_state == 'tun_conflict' or not live_state.get('tun'):
+        raise RuntimeError('当前网络暂不可通，网络通畅后将自动恢复。')
+
+    tun_missing = (not state.get('tun')) if check_tun_field else (supports_recovery and not state.get('tun_healthy'))
+    if link_state == 'tun_conflict' or tun_missing:
         raise RuntimeError('内核运行中，但整机 TUN 路由未生效；请停止后检查其他 VPN。')
+
+
+def await_manual_reselect(seed, deadline, supports_recovery):
+    """轮询服务内存摘要，等待指定序号的手动最低延迟寻优收敛。
+
+    :param seed: `reselect_auto_relay` 返回的初始摘要（含目标序号与代次）。
+    :param deadline: 单调时钟截止时间。
+    :param supports_recovery: 服务是否声明网络恢复能力。
+    :return: 寻优收敛后的最新服务摘要；超时且原线路仍健康时按 `fallback_kept` 返回。
+    """
+    target_seq = seed.get('manual_reselect_seq')
+    expected_auto_gen = str(seed.get('auto_generation') or '')
+    expected_net_gen = seed.get('network_generation')
+    started = time.monotonic()
+    snap = seed
+
+    while True:
+        if snap is None:
+            snap = auto_relay_status()
+
+        if not snap.get('running'):
+            raise RuntimeError('独立内核已退出，请重新连接。')
+
+        raise_if_link_unavailable(snap, supports_recovery)
+
+        current_auto_gen = str(snap.get('auto_generation') or '')
+        if expected_auto_gen and current_auto_gen != expected_auto_gen:
+            raise RuntimeError('检测期间中转线路已变化，请重新检测出口。')
+
+        if expected_net_gen is not None and snap.get('network_generation') != expected_net_gen:
+            raise RuntimeError('检测期间中转线路已变化，请重新检测出口。')
+
+        current_seq = snap.get('manual_reselect_seq')
+        status_text = str(snap.get('manual_reselect_status') or '')
+        if current_seq != target_seq or status_text == 'cancelled':
+            raise RuntimeError('检测期间中转线路已变化，请重新检测出口。')
+
+        if status_text != 'running':
+            return snap
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # 后端兜底超时时若原节点仍健康，按异常保留原线路收口，不中断当前连接。
+            if snap.get('auto_relay_state') in ('ready', 'degraded'):
+                return {**snap, 'manual_reselect_status': 'fallback_kept', 'manual_reselect_incomplete': False}
+
+            raise RuntimeError('中转探测未完成，请稍后重试。')
+
+        interval = 0.25 if (time.monotonic() - started) < 3.0 else 0.5
+        time.sleep(min(interval, remaining))
+        snap = None
+
+
+def format_verify_message(reselect_status, source_state, relay_only, warning, timezone_notice, compat_notice):
+    """按本次手动寻优与出口验证结果拼装简洁的用户提示。
+
+    :param reselect_status: 手动寻优收口状态（非寻优模式为空串）。
+    :param source_state: 最新服务状态快照。
+    :param relay_only: 当前是否为仅中转模式。
+    :param warning: 系统路径/网页连通性附加告警。
+    :param timezone_notice: 时区跟随结果提示。
+    :param compat_notice: 旧版特权服务兼容提示。
+    :return: 展示给用户的完整结果提示字符串。
+    """
+    exit_label = '中转出口' if relay_only else '静态出口'
+    base = exit_label + '与系统 TUN 路径验证完成。'
+    delay_ms = source_state.get('active_relay_delay_ms')
+    delay_text = f'{delay_ms} ms' if type(delay_ms) is int else '延迟未知'
+    relay_name = str(source_state.get('active_relay') or '')
+    incomplete = bool(source_state.get('manual_reselect_incomplete'))
+    tail = warning + timezone_notice + compat_notice
+
+    if reselect_status == 'switched':
+        node_detail = f'{relay_name}，{delay_text}' if relay_name else delay_text
+        if incomplete:
+            return f'部分节点未完成测速，已切换至已测最低延迟中转节点（{node_detail}），{base}' + tail
+
+        return f'已切换至延迟最低中转节点（{node_detail}），{base}' + tail
+
+    if reselect_status == 'kept':
+        if incomplete:
+            return f'部分节点未完成测速，已保留当前已测最低延迟中转节点（{delay_text}），{base}' + tail
+
+        return f'当前中转节点已为最低延迟（{delay_text}），{base}' + tail
+
+    if reselect_status == 'fallback_kept':
+        return f'部分节点测速异常，已保留当前中转节点；{base}' + tail
+
+    return base + tail
+
+
+def prepare_verify_auto_relay(live_state, reselect_fastest, supports_recovery):
+    """核验自动模式中转前置状态；手动重检且服务支持时先完成最低延迟寻优并刷新基线快照。
+
+    :param live_state: `service_status()` 返回的当前服务状态。
+    :param reselect_fastest: 是否由用户手动点击「重新检测」触发最低延迟寻优。
+    :param supports_recovery: 服务是否声明网络恢复能力。
+    :return: `(baseline_state, reselect_status, compat_notice)` 三元组。
+    """
+    if reselect_fastest and service_supports_manual_fastest_reselect(live_state):
+        raw_prev_seq = live_state.get('manual_reselect_seq')
+        previous_seq = raw_prev_seq if type(raw_prev_seq) is int else 0
+        reselect_snap = service('reselect_auto_relay')
+        seq = reselect_snap.get('manual_reselect_seq')
+        status_text = str(reselect_snap.get('manual_reselect_status') or '')
+
+        # 未开启新序号且非复用运行中任务，说明服务前置门控拒绝受理，禁止把上一轮结果当成本轮。
+        accepted = (
+            type(seq) is int
+            and seq > 0
+            and status_text != 'idle'
+            and (seq > previous_seq or status_text == 'running')
+        )
+        if not accepted:
+            raise_if_link_unavailable(reselect_snap, supports_recovery)
+            raise RuntimeError('中转状态已变化，请稍后重新检测出口。')
+
+        after_select = await_manual_reselect(
+            reselect_snap,
+            time.monotonic() + AUTO_PROBE_TIMEOUT_SECONDS,
+            supports_recovery,
+        )
+        reselect_status = str(after_select.get('manual_reselect_status') or '')
+        if reselect_status == 'unavailable':
+            raise RuntimeError('当前主机场与备用机场均无可用中转节点，已进入阻断并等待自动恢复。')
+
+        if after_select.get('auto_relay_state') not in ('ready', 'degraded'):
+            raise RuntimeError('中转状态待确认，请稍后再检测出口。')
+
+        return after_select, reselect_status, ''
+
+    compat_notice = (
+        ' 当前网络服务版本较旧，更新网络服务后可支持重新检测切换最低延迟节点。'
+        if reselect_fastest
+        else ''
+    )
+    relay_state = str(live_state.get('auto_relay_state') or '')
+    if relay_state == 'probing':
+        raise RuntimeError('正在按需探测中转节点，请稍后再检测出口。')
+
+    if relay_state == 'unavailable':
+        notify_recheck_auto_relay()
+        raise RuntimeError('当前暂无可用中转节点，已触发立即重探，请稍后再检测出口。')
+
+    if relay_state not in ('ready', 'degraded'):
+        notify_recheck_auto_relay()
+        raise RuntimeError('中转状态待确认，请稍后再检测出口。')
+
+    return live_state, '', compat_notice
+
+
+def verify(reselect_fastest=False):
+    """重新实测出口与 TUN 路径；手动触发且处于自动模式时先按主机场优先寻优切换至最低延迟节点。
+
+    :param reselect_fastest: 是否由用户手动点击「重新检测」触发最低延迟节点寻优。
+    :return: 同一线路的实测 IP、时间、代次/自动选点版本及可选时区更新。
+    """
+    live_state = service_status()
+    if not live_state.get('running'):
+        raise RuntimeError('独立服务尚未启动，请先启动后检测出口。')
+
+    # 恢复期间 tun 可能短暂为假，先按 link_state 给出恢复提示而非误报其他 VPN 冲突。
+    supports_recovery = service_supports_network_recovery(live_state)
+    raise_if_link_unavailable(live_state, supports_recovery, trigger_waiting_recheck=True, check_tun_field=True)
 
     active_cfg = read_json(DATA / 'active.json', None)
     auto_mode = bool(live_state.get('auto_relay')) or is_auto_config(active_cfg)
     relay_only = is_relay_only_config(active_cfg)
+    reselect_status = ''
+    compat_notice = ''
 
     if auto_mode:
-        relay_state = str(live_state.get('auto_relay_state') or '')
-        if relay_state == 'probing':
-            raise RuntimeError('正在按需探测中转节点，请稍后再检测出口。')
-
-        if relay_state == 'unavailable':
-            notify_recheck_auto_relay()
-            raise RuntimeError('当前暂无可用中转节点，已触发立即重探，请稍后再检测出口。')
-
-        if relay_state not in ('ready', 'degraded'):
-            notify_recheck_auto_relay()
-            raise RuntimeError('中转状态待确认，请稍后再检测出口。')
+        live_state, reselect_status, compat_notice = prepare_verify_auto_relay(
+            live_state, reselect_fastest, supports_recovery
+        )
 
     preferences = settings(create=True)
     profile = next((entry for entry in profiles() if entry['id'] == preferences['selected_profile_id']), {})
@@ -4341,7 +4513,8 @@ def verify():
     try:
         address, system_check = verify_connection(expected)
     except RuntimeError:
-        if auto_mode:
+        # 寻优已因异常保留原节点时跳过二次复测，避免对刚异常的控制口再次触发探测。
+        if auto_mode and reselect_status != 'fallback_kept':
             notify_recheck_auto_relay()
         raise
 
@@ -4400,11 +4573,43 @@ def verify():
     generation_fields['tun'] = bool(source_state.get('tun_healthy')) if 'tun_healthy' in source_state else bool(live_state.get('tun'))
     generation_fields['service_error'] = ''
 
+    previous_verified_ip = preferences.get('last_verified_ip', '')
+    pending_timezone_ip = preferences.get('timezone_sync_pending_ip', '')
     preferences['last_verified_ip'] = address
     preferences['verified_at'] = now()
     put_json(DATA / 'settings.json', preferences)
-    return {**verified, **generation_fields, **summary, 'ip': address, 'verified_at': preferences['verified_at'],
-            'message': ('中转出口' if relay_only else '静态出口') + '与系统 TUN 路径验证完成。' + system_check.get('warning', '')}
+
+    # 出口 IP 变更或上次同 IP 时区同步失败待重试时同步系统时区，失败记录待重试标记以免后续漏同步。
+    timezone_fields = {}
+    timezone_notice = ''
+    needs_timezone_sync = (
+        preferences.get('sync_timezone')
+        and (address != previous_verified_ip or pending_timezone_ip == address)
+    )
+    if needs_timezone_sync:
+        timezone, tz_warning = follow_exit_timezone(address, verified if auto_mode else None)
+        if timezone:
+            timezone_fields['timezone'] = timezone
+            timezone_notice = ' 系统时区已跟随出口设为 ' + timezone + '。'
+            if 'timezone_sync_pending_ip' in preferences:
+                preferences.pop('timezone_sync_pending_ip', None)
+                put_json(DATA / 'settings.json', preferences)
+        elif tz_warning:
+            timezone_notice = ' ' + tz_warning
+            if preferences.get('timezone_sync_pending_ip') != address:
+                preferences['timezone_sync_pending_ip'] = address
+                put_json(DATA / 'settings.json', preferences)
+
+    message = format_verify_message(
+        reselect_status,
+        source_state,
+        relay_only,
+        system_check.get('warning', ''),
+        timezone_notice,
+        compat_notice,
+    )
+    return {**verified, **generation_fields, **summary, **timezone_fields,
+            'ip': address, 'verified_at': preferences['verified_at'], 'message': message}
 
 
 def _sync_silent_timezone(actual, snapshot, verified=None):
@@ -4541,6 +4746,8 @@ def silent_verify():
         sync_timezone = bool(latest_preferences.get('sync_timezone'))
         latest_preferences['last_verified_ip'] = actual
         latest_preferences['verified_at'] = verified_at
+        if actual != previous_verified_ip:
+            latest_preferences.pop('timezone_sync_pending_ip', None)
         latest_preferences['verified_config_generation'] = config_generation
         latest_preferences['verified_network_generation'] = network_generation
         if auto_mode:
@@ -4934,7 +5141,8 @@ def dispatch(request):
         if not imported:
             raise ValueError('独立服务尚未保存静态出口配置。')
         return {'profiles': profiles(), 'message': '当前静态 IP 已载入库。'}
-    if op == 'verify': return verify()
+    if op == 'verify':
+        return verify(reselect_fastest=bool(request.get('reselect_fastest')))
     if op in ('start', 'switch'):
         return select_and_apply(request.get('uid'), request.get('id'), request.get('relay'), start=op == 'start')
     if op == 'set_global_static':
