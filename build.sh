@@ -3,8 +3,8 @@
 # 用法：./build.sh [目标目录]，默认安装到 /Applications。
 set -eu
 cd "$(dirname "$0")"
-VERSION=0.3.25
-BUILD=30
+VERSION=0.3.26
+BUILD=31
 # 显式指定应用和配套服务的最低系统版本，避免 swiftc 按构建机版本抬高运行要求。
 SWIFT_TARGET=arm64-apple-macosx14.0
 DEST="${1:-/Applications}"

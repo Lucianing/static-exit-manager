@@ -30,7 +30,7 @@ Many services judge account risk by IP address, and switching IPs too often can 
 
 **Subscriptions and nodes**
 - Accepts subscription URLs or Clash/Mihomo YAML files, and shows used traffic, total quota, expiry date and days remaining.
-- Relay nodes are speed-tested in the background. You can test the current node or all nodes at once. Switching nodes while connected reconnects and re-verifies the exit automatically.
+- Supports "Auto Select (Fastest Relay)" mode (primary subscription first with automatic fallback, plus clicking Recheck while connected switches to the lowest-latency relay node), as well as manual node selection and single-node or full-subscription latency tests. Switching nodes while connected reconnects and re-verifies the exit automatically.
 - Can import the subscriptions and static exit from an existing Clash Verge setup in one step.
 
 **Static IP library**
@@ -49,7 +49,7 @@ Many services judge account risk by IP address, and switching IPs too often can 
 **Hassle-free**
 - Takes over system traffic and DNS only while connected, and fully restores them afterwards. Permanent system proxy and DNS settings are never changed.
 - If a switch fails, the last working configuration is restored automatically.
-- Built-in update check (one-click manual check in the toolbar, linked to GitHub Releases): download, verify and replace the app in one click.
+- Built-in update check (one-click manual check in the toolbar, linked to GitHub Releases): preview Markdown release notes, download and verify in the background with live progress while keeping your current connection active, and click "重启使用新版本" (Restart to Use New Version) to verify signature and switch.
 
 ## Requirements
 
