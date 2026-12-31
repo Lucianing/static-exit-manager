@@ -2939,10 +2939,24 @@ private extension NSColor {
 
 /// 界面配色：浅色取自设计稿，深色为对应的暗色版本。
 enum Palette {
-    static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+    /// 生成随系统浅色与暗色外观动态切换的 AppKit 颜色。
+    /// - Parameters:
+    ///   - light: 浅色模式下的 24 位十六进制 RGB 值。
+    ///   - dark: 暗色模式下的 24 位十六进制 RGB 值。
+    /// - Returns: 按当前外观实时解析的 `NSColor`。
+    static func nsColor(_ light: UInt32, _ dark: UInt32) -> NSColor {
+        NSColor(name: nil) { appearance in
             NSColor(rgb: appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light)
-        })
+        }
+    }
+
+    /// 生成随系统浅色与暗色外观动态切换的 SwiftUI 颜色。
+    /// - Parameters:
+    ///   - light: 浅色模式下的 24 位十六进制 RGB 值。
+    ///   - dark: 暗色模式下的 24 位十六进制 RGB 值。
+    /// - Returns: 绑定动态 `NSColor` 的 SwiftUI `Color`。
+    static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
+        Color(nsColor: nsColor(light, dark))
     }
     static let accent = dynamic(0x2563EB, 0x3B82F6)
     static let accentText = dynamic(0x1D4ED8, 0x93B4FB)
@@ -3405,6 +3419,447 @@ struct RelayPickerPopover: View {
         }
 
         return (delay.label, Palette.warning, Palette.warningSoft)
+    }
+}
+
+/// 不响应鼠标命中的图标视图，让放大镜区域的点击交由外层搜索框容器统一聚焦。
+private final class PassthroughImageView: NSImageView {
+    /// 忽略自身命中测试，把鼠标事件透传给父视图。
+    /// - Parameter point: 父坐标系中的点击位置。
+    /// - Returns: 固定返回 `nil`。
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+/// 仅在用户主动点击时才接受第一响应者的文本输入框，阻止窗口打开或弹窗关闭时被 AppKit 自动聚焦。
+private final class ClickToFocusTextField: NSTextField {
+    private var allowsFocus = false
+    var onFocusChange: ((Bool) -> Void)?
+
+    override var acceptsFirstResponder: Bool {
+        allowsFocus && isEnabled && !isHiddenOrHasHiddenAncestor
+    }
+
+    override var canBecomeKeyView: Bool {
+        false
+    }
+
+    /// 仅在显式允许聚焦期间接收第一响应者，并通知外层挂载外部点击监听。
+    /// - Returns: 成功进入编辑态时返回 `true`。
+    override func becomeFirstResponder() -> Bool {
+        guard allowsFocus, super.becomeFirstResponder() else {
+            return false
+        }
+
+        onFocusChange?(true)
+        return true
+    }
+
+    /// 用户左键点击输入框时临时放开聚焦限制，交由 AppKit 定位光标或处理拖拽选区。
+    /// - Parameter event: 左键按下事件。
+    override func mouseDown(with event: NSEvent) {
+        withFocusAllowed {
+            super.mouseDown(with: event)
+        }
+    }
+
+    /// 用户右键点击输入框时临时放开聚焦限制，支持未聚焦状态下直接右键粘贴。
+    /// - Parameter event: 右键按下事件。
+    override func rightMouseDown(with event: NSEvent) {
+        withFocusAllowed {
+            super.rightMouseDown(with: event)
+        }
+    }
+
+    /// 字段编辑器退出第一响应者时通知外层移除外部点击监听。
+    /// - Parameter notification: AppKit 文本结束编辑通知。
+    override func textDidEndEditing(_ notification: Notification) {
+        super.textDidEndEditing(notification)
+        onFocusChange?(false)
+    }
+
+    /// 由外层搜索框内边距或图标区域点击触发聚焦，并将光标置于当前文本末尾。
+    func focusAtEnd() {
+        guard currentEditor() == nil else {
+            return
+        }
+
+        // AppKit 编程式聚焦默认全选文本，这里显式把选区收拢到末尾光标。
+        withFocusAllowed {
+            if window?.makeFirstResponder(self) == true, let editor = currentEditor() {
+                let length = (stringValue as NSString).length
+                editor.selectedRange = NSRange(location: length, length: 0)
+            }
+        }
+    }
+
+    /// 在显式用户交互期间临时放开第一响应者门禁，并在进入编辑态后挂载外部失焦监听。
+    /// - Parameter body: 触发 AppKit 聚焦的同步操作。
+    private func withFocusAllowed(_ body: () -> Void) {
+        guard isEnabled else {
+            return
+        }
+
+        allowsFocus = true
+        defer { allowsFocus = false }
+        body()
+
+        if currentEditor() != nil {
+            onFocusChange?(true)
+        }
+    }
+}
+
+/// 承载搜索图标、按需聚焦输入框与清除按钮的容器视图，统一管理命中区域、输入法保护和点击外部失焦。
+private final class SearchBoxView: NSView, NSTextFieldDelegate {
+    private let iconView = PassthroughImageView()
+    private let textField = ClickToFocusTextField(string: "")
+    private let clearButton = NSButton()
+    nonisolated(unsafe) private var mouseMonitor: Any?
+    private var syncedText = ""
+    var onTextChange: ((String) -> Void)?
+
+    override var isFlipped: Bool {
+        true
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupSubviews()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    /// 读取当前输入框文本；处于编辑态时优先读取字段编辑器中的实时内容。
+    private var currentText: String {
+        textField.currentEditor()?.string ?? textField.stringValue
+    }
+
+    /// 初始化放大镜图标、无边框单行输入框与清除按钮的外观和事件回调。
+    private func setupSubviews() {
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        iconView.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfig)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = Palette.nsColor(0x5F6673, 0x949AA5)
+        iconView.setAccessibilityElement(false)
+        addSubview(iconView)
+
+        // 先关换行再开滚动，避免 NSTextFieldCell 重置横向滚动标记导致长文本无法滚动。
+        textField.placeholderString = "搜索名称或 IP"
+        textField.isBordered = false
+        textField.isBezeled = false
+        textField.drawsBackground = false
+        textField.focusRingType = .none
+        textField.font = .systemFont(ofSize: 13)
+        textField.textColor = Palette.nsColor(0x111827, 0xF3F4F6)
+        textField.usesSingleLineMode = true
+        textField.cell?.wraps = false
+        textField.cell?.isScrollable = true
+        textField.delegate = self
+        textField.onFocusChange = { [weak self] focused in
+            if focused {
+                self?.installMouseMonitor()
+                return
+            }
+
+            self?.removeMouseMonitor()
+        }
+        addSubview(textField)
+
+        clearButton.isBordered = false
+        clearButton.bezelStyle = .regularSquare
+        clearButton.imagePosition = .imageOnly
+        clearButton.imageScaling = .scaleProportionallyDown
+        clearButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "清除搜索")?
+            .withSymbolConfiguration(symbolConfig)
+        clearButton.contentTintColor = Palette.nsColor(0x5F6673, 0x949AA5)
+        // 拒绝抢占第一响应者：未聚焦时点清除不唤醒光标，已聚焦时点清除不中断输入。
+        clearButton.refusesFirstResponder = true
+        clearButton.setAccessibilityLabel("清除搜索")
+        clearButton.target = self
+        clearButton.action = #selector(handleClear)
+        clearButton.isHidden = true
+        addSubview(clearButton)
+    }
+
+    /// 按固定内边距排布图标、输入框与清除按钮；预留清除按钮宽度避免编辑中途改框触发裁剪区偏移。
+    override func layout() {
+        super.layout()
+        let padding: CGFloat = 12
+        let spacing: CGFloat = 8
+        let iconSize: CGFloat = 15
+        let clearSize: CGFloat = 16
+
+        iconView.frame = NSRect(
+            x: padding,
+            y: floor((bounds.height - iconSize) / 2),
+            width: iconSize,
+            height: iconSize
+        )
+        clearButton.frame = NSRect(
+            x: max(0, bounds.width - padding - clearSize),
+            y: floor((bounds.height - clearSize) / 2),
+            width: clearSize,
+            height: clearSize
+        )
+
+        let textLeft = iconView.frame.maxX + spacing
+        let textRight = clearButton.frame.minX - spacing
+        let textHeight = ceil(textField.intrinsicContentSize.height)
+        textField.frame = NSRect(
+            x: textLeft,
+            y: floor((bounds.height - textHeight) / 2),
+            width: max(0, textRight - textLeft),
+            height: textHeight
+        )
+    }
+
+    /// 按可用状态与清除按钮显隐更新鼠标指针区域：输入区显示文本光标，清除按钮显示箭头。
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard textField.isEnabled else {
+            return
+        }
+
+        if clearButton.isHidden {
+            addCursorRect(bounds, cursor: .iBeam)
+            return
+        }
+
+        let inputArea = NSRect(x: 0, y: 0, width: max(0, clearButton.frame.minX), height: bounds.height)
+        addCursorRect(inputArea, cursor: .iBeam)
+        addCursorRect(clearButton.frame, cursor: .arrow)
+    }
+
+    /// 点击放大镜图标或上下内边距区域时，将焦点转交给内部输入框。
+    /// - Parameter event: 左键按下事件。
+    override func mouseDown(with event: NSEvent) {
+        textField.focusAtEnd()
+    }
+
+    /// 在容器边缘区域右键点击时先聚焦输入框再转发事件，便于直接弹出粘贴菜单。
+    /// - Parameter event: 右键按下事件。
+    override func rightMouseDown(with event: NSEvent) {
+        guard textField.isEnabled else {
+            return
+        }
+
+        textField.focusAtEnd()
+        if let editor = textField.currentEditor() {
+            editor.rightMouseDown(with: event)
+        }
+    }
+
+    /// 视图移出窗口时移除本地鼠标事件监听，避免悬挂回调。
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            removeMouseMonitor()
+        }
+    }
+
+    /// 输入内容变化时刷新清除按钮；中文输入法组合态未上屏期间暂不回写筛选词，避免列表误闪空态。
+    /// - Parameter obj: AppKit 文本变更通知。
+    func controlTextDidChange(_ obj: Notification) {
+        let current = currentText
+        updateClearButton(for: current)
+
+        if let editor = textField.currentEditor() as? NSTextView, editor.hasMarkedText() {
+            return
+        }
+
+        emitTextChange(current)
+    }
+
+    /// 非输入法组合态下按 Esc 或回车退出输入焦点，停止光标闪烁。
+    /// - Parameters:
+    ///   - control: 触发命令的输入控件。
+    ///   - textView: 当前活跃的字段编辑器。
+    ///   - commandSelector: AppKit 解析出的键盘命令选择器。
+    /// - Returns: 已拦截并处理命令时返回 `true`。
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard !textView.hasMarkedText() else {
+            return false
+        }
+
+        if commandSelector == #selector(NSResponder.cancelOperation(_:))
+            || commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            control.window?.makeFirstResponder(nil)
+            return true
+        }
+
+        return false
+    }
+
+    /// 字段编辑器结束编辑时同步最终上屏文本，防止组合态未提交即失焦导致筛选词滞后。
+    /// - Parameter obj: AppKit 文本结束编辑通知。
+    func controlTextDidEndEditing(_ obj: Notification) {
+        let current = textField.stringValue
+        updateClearButton(for: current)
+        emitTextChange(current)
+    }
+
+    /// 接收 SwiftUI 外部传入的搜索文本，仅在外部值相对上次同步值变化时更新输入框。
+    /// - Parameter value: SwiftUI 当前绑定的搜索文本。
+    func applyExternalText(_ value: String) {
+        guard syncedText != value else {
+            return
+        }
+
+        syncedText = value
+        writeText(value)
+    }
+
+    /// 同步可用状态；更新遮罩弹出导致控件禁用时主动收起第一响应者，隐藏背景闪烁光标。
+    /// - Parameter enabled: 控件当前是否可交互。
+    func setEnabled(_ enabled: Bool) {
+        guard textField.isEnabled != enabled else {
+            return
+        }
+
+        if !enabled && textField.currentEditor() != nil {
+            window?.makeFirstResponder(nil)
+        }
+
+        textField.isEnabled = enabled
+        clearButton.isEnabled = enabled
+        alphaValue = enabled ? 1 : 0.5
+        window?.invalidateCursorRects(for: self)
+    }
+
+    /// 清空搜索文本与未上屏输入法编码，保持当前聚焦或未聚焦状态不变。
+    @objc private func handleClear() {
+        writeText("")
+        emitTextChange("")
+    }
+
+    /// 记录最新已同步文本并回调给 SwiftUI 绑定。
+    /// - Parameter value: 已确认上屏或已清空的文本。
+    private func emitTextChange(_ value: String) {
+        syncedText = value
+        onTextChange?(value)
+    }
+
+    /// 根据搜索词是否为空切换清除按钮显隐，并刷新鼠标指针区域。
+    /// - Parameter value: 当前搜索文本。
+    private func updateClearButton(for value: String) {
+        let shouldHide = value.isEmpty
+        guard clearButton.isHidden != shouldHide else {
+            return
+        }
+
+        clearButton.isHidden = shouldHide
+        window?.invalidateCursorRects(for: self)
+    }
+
+    /// 将外部变更或清除动作写入输入框；编辑态下直接更新字段编辑器以保留当前焦点。
+    /// - Parameter value: 目标搜索文本。
+    private func writeText(_ value: String) {
+        updateClearButton(for: value)
+        guard currentText != value else {
+            return
+        }
+
+        if let editor = textField.currentEditor() {
+            (editor as? NSTextView)?.inputContext?.discardMarkedText()
+            editor.string = value
+            let length = (value as NSString).length
+            editor.selectedRange = NSRange(location: length, length: 0)
+            textField.validateEditing()
+            return
+        }
+
+        textField.stringValue = value
+    }
+
+    /// 挂载同窗口鼠标按下监听：点击搜索框外部时退出编辑态，保留右键菜单与输入法候选窗点击。
+    private func installMouseMonitor() {
+        guard mouseMonitor == nil else {
+            return
+        }
+
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            guard let self, let window = self.window else {
+                return event
+            }
+
+            guard self.textField.currentEditor() != nil else {
+                self.removeMouseMonitor()
+                return event
+            }
+
+            // 仅拦截同一主窗口内的外部点击，放行右键粘贴菜单、顶部菜单栏与输入法候选浮窗。
+            guard event.window === window else {
+                return event
+            }
+
+            let point = self.convert(event.locationInWindow, from: nil)
+            if !self.bounds.contains(point) {
+                window.makeFirstResponder(nil)
+            }
+
+            return event
+        }
+    }
+
+    /// 移除已注册的本地鼠标事件监听器。
+    private func removeMouseMonitor() {
+        guard let monitor = mouseMonitor else {
+            return
+        }
+
+        NSEvent.removeMonitor(monitor)
+        mouseMonitor = nil
+    }
+}
+
+/// 静态 IP 库搜索框：桥接按需聚焦、点击外部失焦与中文输入法保护的 AppKit 搜索视图。
+private struct ProfileSearchField: NSViewRepresentable {
+    @Binding var text: String
+
+    /// 创建原生搜索框容器视图并写入初始状态。
+    /// - Parameter context: SwiftUI 上下文环境。
+    /// - Returns: 初始化完成的 `SearchBoxView`。
+    func makeNSView(context: Context) -> SearchBoxView {
+        let view = SearchBoxView()
+        bind(to: view, isEnabled: context.environment.isEnabled)
+        return view
+    }
+
+    /// 同步最新文本绑定闭包、外部筛选词重置及可用状态。
+    /// - Parameters:
+    ///   - nsView: 已挂载的 `SearchBoxView`。
+    ///   - context: SwiftUI 最新上下文环境。
+    func updateNSView(_ nsView: SearchBoxView, context: Context) {
+        bind(to: nsView, isEnabled: context.environment.isEnabled)
+    }
+
+    /// 将当前 SwiftUI 文本绑定、外部值与可用状态应用到原生视图。
+    /// - Parameters:
+    ///   - view: 目标 `SearchBoxView`。
+    ///   - isEnabled: 环境中的控件可用状态。
+    private func bind(to view: SearchBoxView, isEnabled: Bool) {
+        let binding = $text
+        view.onTextChange = { value in
+            if binding.wrappedValue != value {
+                binding.wrappedValue = value
+            }
+        }
+        view.applyExternalText(text)
+        view.setEnabled(isEnabled)
     }
 }
 
@@ -4389,14 +4844,8 @@ struct ContentView: View {
                         }
                     }
                     Spacer(minLength: 8)
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(Palette.text3)
-                        TextField("搜索名称或 IP", text: $search).textFieldStyle(.plain).font(.system(size: 13))
-                        if !search.isEmpty {
-                            Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.plain).foregroundStyle(Palette.text3).accessibilityLabel("清除搜索")
-                        }
-                    }.padding(.horizontal, 12).frame(width: 220, height: 36)
+                    ProfileSearchField(text: $search)
+                        .frame(width: 220, height: 36)
                         .background(Palette.chip, in: RoundedRectangle(cornerRadius: 10))
                 }
                 profileTable(list.rows, expiredCount: list.purgeableCount)
