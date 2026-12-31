@@ -5,6 +5,8 @@ set -eu
 cd "$(dirname "$0")"
 VERSION=0.3.25
 BUILD=30
+# 显式指定应用和配套服务的最低系统版本，避免 swiftc 按构建机版本抬高运行要求。
+SWIFT_TARGET=arm64-apple-macosx14.0
 DEST="${1:-/Applications}"
 POLICY="/Library/Application Support/StaticExitManagerService/policy.json"
 
@@ -71,9 +73,9 @@ APP="$STAGE/静态出口管理器个人版.app"
 RES="$APP/Contents/Resources"
 mkdir -p "$APP/Contents/MacOS" "$RES/geodata" "$RES/service" "$RES/pylib"
 cp App.swift "$STAGE/main.swift"
-swiftc -disable-sandbox -swift-version 5 -O -framework SwiftUI -framework Security "$STAGE/main.swift" ServiceClient.swift ServiceProtocol.swift -o "$APP/Contents/MacOS/StaticExitManager"
+swiftc -target "$SWIFT_TARGET" -disable-sandbox -swift-version 5 -O -framework SwiftUI -framework Security "$STAGE/main.swift" ServiceClient.swift ServiceProtocol.swift UpdateTransfer.swift UpdateInstaller.swift UpdateViews.swift -o "$APP/Contents/MacOS/StaticExitManager"
 cp Helper.swift "$STAGE/main.swift"
-swiftc -disable-sandbox -swift-version 5 -O -framework Foundation -framework SystemConfiguration "$STAGE/main.swift" ServiceProtocol.swift NetworkPolicy.swift VPNGateway.swift -o "$RES/service/local.staticexit.network"
+swiftc -target "$SWIFT_TARGET" -disable-sandbox -swift-version 5 -O -framework Foundation -framework SystemConfiguration "$STAGE/main.swift" ServiceProtocol.swift NetworkPolicy.swift VPNGateway.swift -o "$RES/service/local.staticexit.network"
 cp backend.py "$RES/backend.py"
 cp -R vendor/pylib/yaml vendor/pylib/LICENSE-pyyaml "$RES/pylib/"
 # 图标由 make_icon.swift 生成并随源码保存；重新设计后执行 swift make_icon.swift Assets。

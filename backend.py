@@ -7,6 +7,7 @@ import csv
 import datetime
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import math
@@ -5136,16 +5137,52 @@ def app_version():
 
 
 def version_tuple(value):
-    parts = re.findall(r'\d+', str(value))[:4]
-    return tuple(int(part) for part in parts) if parts else (0,)
+    """将应用或发布版本转换为可按段比较的整数元组。
 
+    :param value: 去掉发布标签前缀的版本字符串。
+    :return: 一至四段十进制版本号组成的元组。
+    :raises ValueError: 版本缺失或含非版本内容。
+    """
+    # 不能把缺失版本当成 0，也不能截取错误标签中的数字去匹配安装包。
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]+(?:\.[0-9]+){0,3}', value):
+        raise ValueError('应用或 GitHub 发布的版本号无效。')
+
+    return tuple(int(part) for part in value.split('.'))
+
+def validate_update_url(url, version, tag=None):
+    """核对 GitHub 发布包地址中的仓库、标签和安装包文件名。
+
+    :param url: 发布资产的下载地址字符串。
+    :param version: 不含标签前缀的版本字符串。
+    :param tag: 检查发布时取得的原始标签字符串，独立下载请求不带此字段。
+    :return: 无。
+    :raises ValueError: 下载地址与本仓库的目标版本不符。
+    """
+    # 检查时标签已经过版本比较，下载请求只携带版本号，需要重新校验。
+    if tag is None:
+        version_tuple(version)
+
+    tags = (tag,) if tag is not None else (version, f'v{version}', f'V{version}')
+    filename = f'StaticExitManager-{version}-arm64.dmg'
+    if not any(url == f'{UPDATE_PAGE}/download/{item}/{filename}' for item in tags):
+        raise ValueError('新版本安装包的 GitHub 下载地址无效。')
 
 def check_update(force=False):
+    """按自动检查间隔读取正式发布，只有可下载且可校验的新版才返回安装包信息。
+
+    :param force: 手动检查时传入 True，绕过 24 小时节流。
+    :return: 跳过、已是最新或有可用更新的结果字典，有新版时附完整 Markdown 发布说明。
+    :raises RuntimeError: 无法获取发布或新版安装包不可用。
+    :raises ValueError: 版本号或下载地址无效。
+    """
     current = app_version()
     state_path = DATA / 'update-check.json'
-    state = read_json(state_path, {}) or {}
-    if not force and time.time() - float(state.get('checked_at', 0)) < UPDATE_CHECK_SECONDS:
-        return {'available': False, 'current': current, 'skipped': True}
+    # 手动检查直接查询发布，旧节流记录损坏也不应阻止刷新。
+    if not force:
+        state = read_json(state_path, {}) or {}
+        if time.time() - float(state.get('checked_at', 0)) < UPDATE_CHECK_SECONDS:
+            return {'available': False, 'current': current, 'skipped': True}
+
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(UPDATE_API, headers={'Accept': 'application/vnd.github+json',
                                                           'User-Agent': 'StaticExitManager/' + current})
@@ -5166,57 +5203,241 @@ def check_update(force=False):
             continue
         except (OSError, ValueError):
             continue
+
     if release is None:
         raise RuntimeError('无法连接 GitHub 检查更新，请稍后重试。')
+
     put_json(state_path, {'checked_at': time.time()})
-    latest = str(release.get('tag_name', '')).lstrip('vV')
-    asset = next((item for item in release.get('assets', [])
-                  if re.fullmatch(r'StaticExitManager-[\d.]+-arm64\.dmg', str(item.get('name', '')))), None)
-    page = str(release.get('html_url', '')) or UPDATE_PAGE
-    if not latest or version_tuple(latest) <= version_tuple(current) or asset is None:
-        return {'available': False, 'current': current, 'latest': latest or current, 'page': page}
-    digest = str(asset.get('digest') or '')
-    sha = digest.split(':', 1)[1] if digest.startswith('sha256:') else ''
-    if not re.fullmatch(r'[0-9a-f]{64}', sha):
-        found = re.search(r'\b([0-9a-f]{64})\b', str(release.get('body', '')))
-        sha = found.group(1) if found else ''
-    if not sha:
+    tag = release.get('tag_name')
+    latest = tag[1:] if isinstance(tag, str) and tag.startswith(('v', 'V')) else tag
+    page = release.get('html_url') or UPDATE_PAGE
+    if version_tuple(latest) <= version_tuple(current):
+        return {'available': False, 'current': current, 'latest': latest, 'page': page}
+
+    # 同一发布可以附带其他版本的文件，缺少目标包时不能将其当成已是最新。
+    filename = f'StaticExitManager-{latest}-arm64.dmg'
+    asset = next((item for item in release.get('assets', []) if item.get('name') == filename), None)
+    if asset is None:
+        raise RuntimeError(f'新版本缺少安装包 {filename}。')
+
+    url = asset.get('browser_download_url')
+    validate_update_url(url, latest, tag)
+    size = int(asset.get('size') or 0)
+    if size > UPDATE_MAX_BYTES:
+        raise RuntimeError('新版本安装包超出 300 MiB 大小限制。')
+
+    # GitHub 未提供合法的资产摘要时，沿用发布说明中的 SHA-256。
+    notes = str(release.get('body') or '')
+    digest = re.fullmatch(r'sha256:([0-9a-f]{64})', str(asset.get('digest') or ''), re.IGNORECASE)
+    if not digest:
+        digest = re.search(r'\b([0-9a-fA-F]{64})\b', notes)
+
+    if not digest:
         raise RuntimeError('新版本缺少 SHA-256 校验值，已停止更新。')
-    return {'available': True, 'current': current, 'latest': latest, 'notes': str(release.get('body', ''))[:4000],
-            'url': str(asset.get('browser_download_url', '')), 'sha256': sha, 'size': int(asset.get('size') or 0),
-            'page': page}
 
+    # 弹窗滚动展示完整发布说明，避免截断列表、代码块或行内格式。
+    return {'available': True, 'current': current, 'latest': latest, 'notes': notes, 'url': url,
+            'sha256': digest.group(1).lower(), 'size': size if size > 0 else None, 'page': page}
 
-def download_update(url, sha256, version):
-    parsed = urllib.parse.urlsplit(str(url))
-    if parsed.scheme != 'https' or parsed.hostname != 'github.com' or not re.fullmatch(r'[0-9a-f]{64}', str(sha256)):
-        raise ValueError('更新地址或校验值无效。')
-    target_dir = DATA / 'updates'
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for old in target_dir.glob('*.dmg'):
-        old.unlink(missing_ok=True)
-    target = target_dir / f'StaticExitManager-{re.sub(r"[^0-9.]", "", str(version))}-arm64.dmg'
-    digest, size = hashlib.sha256(), 0
+class UpdateDownloadError(RuntimeError):
+    """保留可展示的下载失败分类，避免把重定向地址或底层异常写进事件。"""
+
+    def __init__(self, code, message):
+        """绑定流式协议的错误码与界面可展示的原因。
+
+        :param code: 下载失败分类字符串。
+        :param message: 不含临时下载地址的错误说明。
+        :return: 无。
+        """
+        super().__init__(message)
+        self.code = code
+
+def emit_update_event(task_id, kind, **fields):
+    """把一次下载的事件作为独立 JSON 行交给界面。
+
+    :param task_id: 小写 UUID 字符串。
+    :param kind: progress、verifying 或 result。
+    :param fields: 本阶段的字节计数或结果字段。
+    :return: 无。
+    """
+    event = {'task_id': task_id, 'kind': kind, **fields}
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+def receive_update(url, stream, task_id, size, sha256):
+    """分块接收发布文件，按写入量报告进度，结束时核对可信长度和摘要。
+
+    :param url: 已核对的 HTTPS 发布地址。
+    :param stream: 本次任务的无缓冲二进制写入流。
+    :param task_id: 下载任务的小写 UUID 字符串。
+    :param size: 发布资产的正数字节数或 None。
+    :param sha256: 发布信息给出的小写摘要字符串。
+    :return: 通过校验的实际字节数。
+    :raises UpdateDownloadError: 响应、网络、写入或校验失败。
+    """
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(urllib.request.Request(url, headers={'User-Agent': 'StaticExitManager'}), timeout=60) as response:
-            if urllib.parse.urlsplit(response.url).hostname not in UPDATE_HOSTS:
-                raise ValueError('更新下载被重定向到未知地址。')
-            with open(target, 'wb') as stream:
-                while chunk := response.read(1024 * 1024):
-                    size += len(chunk)
-                    if size > UPDATE_MAX_BYTES:
-                        raise ValueError('更新文件超出大小限制。')
-                    digest.update(chunk)
-                    stream.write(chunk)
-    except (OSError, ValueError) as error:
-        target.unlink(missing_ok=True)
-        raise RuntimeError('下载更新失败：' + (str(error) if isinstance(error, ValueError) else '网络错误，请稍后重试。')) from None
-    if digest.hexdigest() != sha256:
-        target.unlink(missing_ok=True)
-        raise RuntimeError('更新文件校验失败，已删除下载内容。')
-    return {'path': str(target), 'message': '更新已下载并通过校验。'}
+    request = urllib.request.Request(url, headers={'User-Agent': 'StaticExitManager'})
+    digest = hashlib.sha256()
+    received = 0
+    reported = 0
+    last_report = None
 
+    # 60 秒仅限制一次阻塞的网络操作，持续收到数据时可以下载更久。
+    try:
+        with opener.open(request, timeout=60) as response:
+            final = urllib.parse.urlsplit(response.url)
+            if final.scheme != 'https' or final.hostname not in UPDATE_HOSTS:
+                raise UpdateDownloadError('network', '更新下载被重定向到未知地址。')
+
+            # HTTPResponse.length 会随读取递减，分块传输或没有有效长度时为 None。
+            length = response.length or None
+            if length and length > UPDATE_MAX_BYTES:
+                raise UpdateDownloadError('oversize', '更新文件超出 300 MiB 大小限制。')
+
+            if size and length and length > size:
+                raise UpdateDownloadError('length', '更新文件长度与预期不符，请重新下载。')
+
+            total = size or length
+            # read1 不等待凑满整个缓冲区，慢速响应的首批字节也能直接展示。
+            while chunk := response.read1(64 * 1024):
+                if received + len(chunk) > UPDATE_MAX_BYTES:
+                    raise UpdateDownloadError('oversize', '更新文件超出 300 MiB 大小限制。')
+
+                if size and received + len(chunk) > size:
+                    raise UpdateDownloadError('length', '更新文件长度与预期不符，请重新下载。')
+
+                # 无缓冲写入可能短写，不能把未写完的块记入进度或摘要。
+                try:
+                    written = stream.write(chunk)
+                except OSError:
+                    written = 0
+
+                if written != len(chunk):
+                    raise UpdateDownloadError('disk', '更新文件写入失败，请检查磁盘空间和写入权限。')
+
+                digest.update(chunk)
+                received += written
+                if last_report is None or time.monotonic() - last_report >= 0.25:
+                    emit_update_event(task_id, 'progress', received=received, total=total)
+                    reported = received
+                    last_report = time.monotonic()
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise UpdateDownloadError('http', f'下载更新失败（HTTP {error.code}），请稍后重试。') from None
+    except http.client.IncompleteRead:
+        raise UpdateDownloadError('length', '更新文件下载不完整，请重新下载。') from None
+    except (OSError, http.client.HTTPException) as error:
+        # 建连超时可能包在 URLError.reason 中，读取超时直接抛出 TimeoutError。
+        if isinstance(getattr(error, 'reason', error), TimeoutError):
+            raise UpdateDownloadError('timeout', '下载更新超时，请检查网络后重试。') from None
+
+        raise UpdateDownloadError('network', '无法连接更新下载源，请检查网络后重试。') from None
+
+    # read1 遇到定长响应提前结束时也会返回空串。补齐合并间隔内的进度，保留下载中断的展示。
+    if total and received < total:
+        if received > reported:
+            emit_update_event(task_id, 'progress', received=received, total=total)
+
+        raise UpdateDownloadError('length', '更新文件下载不完整，请重新下载。')
+
+    # 校验前立即发送末次写入量，即使上一条进度距今不足 250 ms。
+    emit_update_event(task_id, 'verifying', received=received, total=total)
+
+    if not received or (size and received != size) or (length and received != length):
+        raise UpdateDownloadError('length', '更新文件长度与预期不符，请重新下载。')
+
+    if digest.hexdigest() != sha256:
+        raise UpdateDownloadError('digest', '更新文件 SHA-256 校验失败，请重新下载。')
+
+    return received
+
+def download_update(url, sha256, version, *, task_id, size=None):
+    """为本次下载独占创建临时包，校验通过后由调用方发布。
+
+    :param url: 对应版本的 GitHub 正式发布地址。
+    :param sha256: 发布信息给出的小写摘要字符串。
+    :param version: 无标签前缀的目标版本字符串。
+    :param task_id: 流式请求已核对的小写 UUID 字符串。
+    :param size: 发布资产的正数字节数或 None。
+    :return: 已通过校验的写入字节数字典。
+    :raises ValueError: 下载地址与本仓库的目标版本不符。
+    :raises UpdateDownloadError: 网络、文件写入或校验失败。
+    """
+    validate_update_url(url, version)
+    if not isinstance(sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', sha256):
+        raise UpdateDownloadError('digest', '更新文件缺少有效的 SHA-256 校验值。')
+
+    if type(size) is not int or size <= 0:
+        size = None
+    if size and size > UPDATE_MAX_BYTES:
+        raise UpdateDownloadError('oversize', '更新文件超出 300 MiB 大小限制。')
+
+    target = DATA / 'updates' / f'{task_id}.part'
+    try:
+        ensure_private_data_dir(DATA)
+        ensure_private_data_dir(target.parent)
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # 只有独占创建成功后才可清理此路径，防止误删已存在的同名文件。
+        try:
+            with os.fdopen(descriptor, 'wb', buffering=0) as stream:
+                received = receive_update(url, stream, task_id, size, sha256)
+
+            # Swift 等待唯一成功终态和子进程正常退出后才发布此文件。
+            return {'received': received}
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+    except OSError:
+        raise UpdateDownloadError('disk', '无法保存更新文件，请检查磁盘空间和写入权限。') from None
+
+def stream_update(request: dict) -> None:
+    """独立处理带 ID 的下载请求，成功和失败均只输出一个结果事件。
+
+    :param request: 含任务 ID、版本、地址、摘要与可选大小的请求字典。
+    :return: 无。
+    """
+    task_id = request.get('task_id')
+    try:
+        # 拒绝 UUID 的其它书写形式，避免两个任务通过不同字符串指向同一文件。
+        if not isinstance(task_id, str) or str(uuid.UUID(task_id)) != task_id:
+            raise ValueError('下载任务标识无效。')
+
+        result = download_update(request.get('url'), request.get('sha256'), request.get('version'),
+                                 task_id=task_id, size=request.get('size'))
+        result['ok'] = True
+    except UpdateDownloadError as error:
+        result = {'ok': False, 'code': error.code, 'error': str(error)}
+    except Exception:
+        # HTTP 库抛出的异常可能含签名查询串，未分类错误也不能原样返回。
+        result = {'ok': False, 'code': 'network', 'error': '更新下载请求失败，请重新检查更新。'}
+
+    emit_update_event(task_id, 'result', **result)
+
+def stop_for_update() -> dict:
+    """在 main 已持有操作锁时为应用更新确认停连，保留配置恢复记录。
+
+    :return: 已明确停止的服务状态字典。
+    :raises RuntimeError: 有待恢复配置、服务状态未知或无法确认停连成功。
+    """
+    # 普通 stop 会清除 pending.json。安装必须等待用户先处理未完成的配置操作。
+    if (DATA / 'pending.json').exists():
+        raise RuntimeError('请先在主界面处理「上次配置操作尚未恢复完成」，再重试安装。')
+
+    state = service_status()
+    if state.get('ok') is True and state.get('state_known') is True and state.get('running') is True:
+        # 只有实况表明需要断开时才撤销在途检测，不能在进入操作锁时提前取消。
+        cancel_network_background_jobs()
+        try:
+            service('stop')
+        except (RuntimeError, OSError, ValueError) as error:
+            raise RuntimeError('停止连接失败，请刷新确认连接状态后重试安装。') from error
+
+        state = service_status()
+
+    # 服务失联时也会返回 running=false；停止请求成功同样需要实况确认。
+    if state.get('ok') is not True or state.get('state_known') is not True or state.get('running') is not False:
+        raise RuntimeError('无法确认连接已停止，请检查网络服务并刷新状态后重试安装。')
+
+    return {'ok': True, 'state_known': True, 'running': False}
 
 def dispatch(request):
     """分派界面发起的后端任务。
@@ -5233,7 +5454,6 @@ def dispatch(request):
     if op == 'prewarm': return prewarm(request.get('id'), request.get('relay'))
     if op == 'status': return status()
     if op == 'check_update': return check_update(bool(request.get('force')))
-    if op == 'download_update': return download_update(request.get('url'), request.get('sha256'), request.get('version'))
     if op == 'node_delays': return node_delays(request.get('subscription_uid'), request.get('names'))
     if op == 'list': return {'profiles': profiles()}
     if op == 'save': return save(request['profile'])
@@ -5264,6 +5484,9 @@ def dispatch(request):
                                  refresh_gateways=bool(request.get('refresh_gateways')))
 
     if op == 'select_subscription': return choose_subscription(request['uid'])
+    if op == 'stop_for_update':
+        return stop_for_update()
+
     if op == 'stop':
         service('stop')
         (DATA / 'pending.json').unlink(missing_ok=True)
@@ -5285,10 +5508,35 @@ def cancel_network_background_jobs() -> None:
     cancel_deferred_checks()
     cancel_silent_verify()
 
+def require_no_install_handoff() -> None:
+    """在配置操作锁内检查更新交接是否仍在进行。
+
+    :return: 没有交接或仅余未消费的回执时正常返回。
+    :raises RuntimeError: 安装进程仍独占交接记录，本次不能改变连接。
+    """
+    # 预检先发布加锁记录，再争用配置操作锁。探测后仍持有配置操作锁，停连不会越过本次操作。
+    try:
+        descriptor = os.open(DATA / 'updates' / 'install.json', os.O_RDONLY | os.O_SHLOCK | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except BlockingIOError:
+        raise RuntimeError('正在安装应用更新，请等待安装结束后再操作连接。') from None
+
+    os.close(descriptor)
+
 def main():
-    """从标准输入读取请求，按操作类型加锁并向标准输出写入 JSON，无返回值。"""
+    """从标准输入读取请求，下载独立输出事件，其余操作返回单个 JSON，无返回值。"""
     try:
         request = json.load(sys.stdin)
+    except ValueError as error:
+        print(json.dumps({'ok': False, 'error': str(error)}, ensure_ascii=False))
+        return
+
+    # 下载的目录写入错误也要按事件协议返回，不占用配置事务锁或追加普通响应。
+    if isinstance(request, dict) and request.get('op') == 'download_update':
+        return stream_update(request)
+
+    try:
         DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
         # 只读的补充检测不占用连接操作锁，避免后台检测期间阻塞用户的下一步操作。
         if request.get('op') in BACKGROUND_OPS:
@@ -5312,7 +5560,7 @@ def main():
                         result = {'ok': True, 'status': 'cancelled', 'deferred_checks_pending': False}
             print(json.dumps(result, ensure_ascii=False))
             return
-        if request.get('op') in ('exit_location', 'prewarm', 'check_update', 'download_update', 'get_route_exclude'):
+        if request.get('op') in ('exit_location', 'prewarm', 'check_update', 'get_route_exclude'):
             result = {'ok': True, **dispatch(request)}
             print(json.dumps(result, ensure_ascii=False))
             return
@@ -5321,9 +5569,15 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('另一个操作正在进行，请稍后重试。') from None
-            if request.get('op') in NETWORK_OPS:
+
+            # 仅走中转名单只在实际热重载时撤销后台检测，交接期间仍需在分派前拒绝该请求。
+            op = request.get('op')
+            if op in NETWORK_OPS or op == 'set_relay_only_targets':
+                require_no_install_handoff()
+
+            if op in NETWORK_OPS:
                 cancel_network_background_jobs()
-            elif request.get('op') in ('verify', 'set_sync_timezone'):
+            elif op in ('verify', 'set_sync_timezone'):
                 # 手动重检与时区开关切换前先中止在途静默核验，避免并发写盘或反写已关闭的时区。
                 cancel_silent_verify()
             result = {'ok': True, **dispatch(request)}

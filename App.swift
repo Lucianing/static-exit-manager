@@ -145,10 +145,18 @@ struct SubscriptionUsage: Decodable {
 }
 
 /// 线程安全保存待终止的单个后台子进程引用，供 `withTaskCancellationHandler` 即时发出 `SIGTERM`。
-private final class CancellableProcessBox: @unchecked Sendable {
+final class CancellableProcessBox: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var process: Process?
+
+    /// 主线程投递进度前读取取消标记，子进程退出后管道内仍可能留有事件。
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        return cancelled
+    }
 
     /// 在持锁状态下核对取消标记并启动子进程，避免启动前取消窗口导致漏发 `SIGTERM`。
     /// - Parameter process: 待启动的子进程实例。
@@ -251,13 +259,13 @@ private func backendReply(_ request: [String: Any], terminateOnCancel: Bool = fa
         ?? ["ok": false, "error": "后台响应异常，请刷新后重试。"]
 }
 
-struct UpdateInfo: Decodable, Identifiable {
+struct UpdateInfo: Decodable {
     let latest: String
     let notes: String
     let url: String
     let sha256: String
+    let size: Int64?
     let page: String
-    var id: String { latest }
 }
 
 /// 手动检查更新的结果：已是最新或检查失败时弹窗告知，并可前往 GitHub 发布页。
@@ -267,15 +275,26 @@ struct UpdateCheckResult: Identifiable {
     let detail: String
 }
 
-/// 更新相关弹窗只用一个 alert 修饰符呈现：同一视图上叠加两个 alert(item:) 时，SwiftUI 只会显示外层那个，
-/// 0.3.19–0.3.20 因此吞掉了「发现新版本」弹窗。
-enum UpdatePrompt: Identifiable {
-    case available(UpdateInfo)
-    case result(UpdateCheckResult)
-    var id: String {
+enum UpdatePhase {
+    case idle, available, connecting, downloading, cancelling, verifying, ready, failed
+    case preparing, stopping, installing
+
+    var canCancel: Bool { self == .connecting || self == .downloading }
+    var transferring: Bool { canCancel || self == .cancelling || self == .verifying }
+    var installingUpdate: Bool { self == .preparing || self == .stopping || self == .installing }
+}
+
+enum UpdateFailure {
+    case interrupted
+    case download(String)
+    case verification(String)
+    case installation(String, UpdateInstallError)
+
+    var reason: String {
         switch self {
-        case .available(let info): return "available-" + info.id
-        case .result(let result): return "result-" + result.id.uuidString
+        case .interrupted: return "上次退出时更新尚未下载或校验完成。重新下载会先检查发布信息，再从头下载。"
+        case .download(let text), .verification(let text): return text
+        case .installation(_, let error): return error.localizedDescription
         }
     }
 }
@@ -403,8 +422,38 @@ struct VerifiedExitKey: Equatable {
     private var darwinObserverRegistered = false
     private var unavailableNoticeKey = ""
     @Published var configuredServer = ""
-    @Published var updatePrompt: UpdatePrompt?
-    @Published var checkingUpdate = false
+    @Published var updateCheckResult: UpdateCheckResult?
+    @Published var updatePhase: UpdatePhase = .idle
+    @Published var updateVisible = false
+    @Published var updateNotice = ""
+    @Published var updateToast = ""
+    @Published private(set) var restoringUpdate = true
+    @Published private(set) var updateBlockReason = ""
+    @Published var serviceUpdateWarning: UpdatePackage?
+    /// 更新目录被占用或交接待核对时禁止更新，过期文件清理告警仅用于提示。
+    var updateBanner: String {
+        updateBlockReason.isEmpty && updatePhase == .idle ? updateNotice : updateBlockReason
+    }
+
+    let updateProgress = UpdateProgress()
+    var updateInfo: UpdateInfo?
+    var updatePackage: UpdatePackage?
+    var updateFailure: UpdateFailure?
+    var updateID: UUID?
+    var updateTask: Task<Void, Never>?
+    var updateHandedOff = false
+    fileprivate var quitting = false
+    // 关窗、后台下载及退出收尾期间都由同一个管理器持锁，正常退出由系统释放。
+    private var updateStoreLock: FileHandle?
+    private var restoreTask: Task<Void, Never>?
+    private(set) var interruptedPackage: UpdatePackage?
+    private var retryingInterrupted = false
+    private var updateToastTask: Task<Void, Never>?
+    private var startupUpdateMessage = ""
+    // 仅在有手动请求等待结果时禁用检查入口，启动自动检查期间仍允许用户加入。
+    @Published private(set) var checkingUpdate = false
+    @Published private(set) var latestReleaseConfirmed = false
+    @Published private(set) var registeringService = false
     @Published var configuredPort = 0
     @Published var exitIP = ""
     @Published var verifiedAt: Date?
@@ -414,7 +463,8 @@ struct VerifiedExitKey: Equatable {
     private var locationRequestID = UUID()
     private var deferredCheckTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
-    private var autoUpdateCheckTask: Task<Void, Never>?
+    private var updateCheckTask: Task<Void, Never>?
+    private var updateCheckID: UUID?
     @Published var checking = false
     @Published var busy = false
     @Published var activity = ""
@@ -654,11 +704,8 @@ struct VerifiedExitKey: Equatable {
         setMessage("未找到磁盘上的应用文件，请退出后从「应用程序」重新打开。")
     }
 
-    /// 安装网络服务前收口在途后台任务，避免清理旧运行态后仍被旧子进程写回过期文件。
+    /// 安装网络服务前中止在途测速、补检和预热等后台任务。
     private func cancelBackgroundTasksForServiceInstall() {
-        autoUpdateCheckTask?.cancel()
-        autoUpdateCheckTask = nil
-
         let hadLatency = latencyTask != nil
         let hadDeferred = deferredCheckTask != nil
         stopManualLatencyTasks()
@@ -694,9 +741,34 @@ struct VerifiedExitKey: Equatable {
         messageIsLinkError = isLinkError
     }
 
-    /// 请求管理员授权安装或更新网络服务，并在安装前中止在途后台任务。
-    func registerService() {
-        guard !busy else {
+    /// 安装或更新网络服务，授权前等待更新检查退出，避免清理缓存后又被旧进程写回。
+    /// - Parameter approvedPackage: 用户确认可在服务安装成功后清除的更新包标识。
+    func registerService(approvedPackage: UUID? = nil) {
+        guard !busy, !quitting, !updatePhase.installingUpdate else {
+            return
+        }
+
+        // 另一份管理器可能仍在写检查缓存或更新包，这里不能启动会清理共享目录的服务安装。
+        guard updateBlockReason.isEmpty else {
+            error = true
+            setMessage(updateBlockReason)
+            return
+        }
+
+        // 服务安装将清理运行态，不能和写入文件、取消收尾或离线复核并发。
+        if restoringUpdate || updatePhase.transferring {
+            error = true
+            if updatePhase.canCancel {
+                setMessage("正在下载应用更新，请先取消下载或等待下载完成。")
+                return
+            }
+
+            setMessage(updatePhase == .cancelling ? "请等待取消下载完成。" : "正在校验应用更新，请等待校验完成。")
+            return
+        }
+
+        if let package = updatePackage, package.id != approvedPackage {
+            serviceUpdateWarning = package
             return
         }
 
@@ -708,25 +780,56 @@ struct VerifiedExitKey: Equatable {
             return
         }
 
-        cancelBackgroundTasksForServiceInstall()
+        serviceUpdateWarning = nil
+        registeringService = true
         busy = true
-        setMessage(serviceVersionMismatch
+        cancelBackgroundTasksForServiceInstall()
+        activity = serviceVersionMismatch
             ? "请在系统弹窗中输入管理员密码，更新网络服务并清理旧运行态…"
-            : "请在系统弹窗中输入管理员密码，安装网络服务…")
+            : "请在系统弹窗中输入管理员密码，安装网络服务…"
         error = false
 
         Task {
+            await cancelUpdateCheck()
+
             // 管理员授权弹窗会等待用户输入，放到后台避免界面卡住。
             let result = await Task.detached { registerNetworkService() }.value
+            let succeeded = result["ok"] as? Bool == true
+            let message = result[succeeded ? "message" : "error"] as? String ?? "网络服务安装结果未知，请刷新。"
+            let cleanupWarning = await reconcileServiceUpdate(succeeded: succeeded)
+            let installMessage = message + cleanupWarning
+
+            registeringService = false
             busy = false
             refreshServiceStatus()
-            error = result["ok"] as? Bool != true
-            let installMessage = result[error ? "error" : "message"] as? String ?? "网络服务安装结果未知，请刷新。"
+            error = !succeeded
             setMessage(installMessage)
-            if !error {
+            if succeeded {
                 load(verify: false, preservedMessage: installMessage)
             }
         }
+    }
+
+    /// 在解除服务安装互斥前处理已确认的本地包，授权失败时按实际文件重新判断能否安装。
+    /// - Parameter succeeded: 网络服务是否已安装成功。
+    /// - Returns: 需要追加在服务安装结果后的更新文件清理告警。
+    private func reconcileServiceUpdate(succeeded: Bool) async -> String {
+        guard let package = updatePackage else {
+            return ""
+        }
+        guard succeeded else {
+            await verifyStoredUpdate(package)
+            return ""
+        }
+
+        let warning = invalidateUpdatePackage(package)
+        updatePhase = .idle
+        updateFailure = nil
+        updateInfo = nil
+        updateNotice = ""
+        updateVisible = false
+
+        return warning
     }
 
     /// 读取本机配置与服务运行状态；可选在确认已连接后追加实测。
@@ -1008,105 +1111,705 @@ struct VerifiedExitKey: Equatable {
         }
     }
 
-    /// 启动时（后端限制为每 24 小时一次）或手动检查 GitHub 最新 Release；发现新版本时弹窗。
-    /// 手动检查不占用 busy 状态，其他操作进行中也可检查；结果始终以弹窗告知。
-    /// - Parameter manual: 是否为用户主动触发；自动检查支持在安装服务前立即终止子进程。
-    func checkForUpdates(manual: Bool) {
-        if manual {
-            guard !checkingUpdate else {
-                return
-            }
-            checkingUpdate = true
-        } else {
-            autoUpdateCheckTask?.cancel()
+    /// 首次显示主窗口时独占更新目录，依次核对安装回执、离线恢复本地包并按原节流规则检查发布。
+    func restoreUpdateOnce() async {
+        guard restoringUpdate, restoreTask == nil, !quitting else {
+            return
         }
 
-        let task = Task {
-            let reply = await backendReply(["op": "check_update", "force": manual], terminateOnCancel: !manual)
-            if manual {
-                checkingUpdate = false
-            } else {
-                guard !Task.isCancelled else {
-                    return
+        // 由管理器持有恢复任务，窗口关闭或视图重建都不能中断并重做本地复核。
+        restoreTask = Task {
+            defer {
+                // 脚本还在替换或回执属于另一位置时，让目标应用能接手核对，当前副本不再操作更新目录。
+                if !updateBlockReason.isEmpty {
+                    updateStoreLock = nil
                 }
-                autoUpdateCheckTask = nil
+
+                restoringUpdate = false
+                restoreTask = nil
             }
 
-            if reply["ok"] as? Bool == true, reply["available"] as? Bool == true, let info: UpdateInfo = decode(reply) {
-                updatePrompt = .available(info)
+            guard !quitting else {
                 return
             }
 
+            let result: InstallResult?
+            do {
+                // 加锁前不能把另一个进程的活动下载当作上次退出留下的半包。
+                updateStoreLock = try UpdateStore.acquireLock()
+                result = try UpdateInstaller.consumeResult(bundle: Bundle.main.bundleURL, version: UpdateSource.currentVersion)
+            } catch {
+                updateBlockReason = error.localizedDescription
+                return
+            }
+
+            // 交接尚未结束或属于其他安装位置时，不接管其 DMG 和元数据。
+            if let result, !result.consumed {
+                let current = result.installed ? "" : "当前版本 v\(result.actualVersion)。"
+                updateBlockReason = result.summary + current + (result.cleanupWarning ?? "")
+                return
+            }
+
+            if UpdateInstaller.hasHandoff {
+                updateBlockReason = "另一次更新尚未核对，请稍后重新打开原位置的应用。"
+                return
+            }
+
+            await restoreStoredUpdate()
+            if let result {
+                presentInstallResult(result)
+            }
+        }
+        await restoreTask?.value
+
+        guard !quitting, updateBlockReason.isEmpty else {
+            checkingUpdate = false
+            return
+        }
+
+        checkForUpdates(manual: checkingUpdate)
+    }
+
+    /// 按上次任务的持久状态判断是否可以离线复核，不把残留文件当成完整包。
+    private func restoreStoredUpdate() async {
+        do {
+            guard let record = try UpdateStore.load() else {
+                return
+            }
+
+            let package = record.package
+            guard UpdateInstaller.isNewer(package.version, than: UpdateSource.currentVersion) else {
+                // 已升级后只需清理旧文件，记录受锁不能把真实的安装结果变成校验失败。
+                updateNotice = invalidateUpdatePackage(package)
+                return
+            }
+
+            // 包改名成功但就绪记录尚未写入就退出时，也必须从零下载。
+            guard record.ready else {
+                try UpdateStore.discard(package.id, keepingRecord: true)
+                interruptedPackage = package
+                updateFailure = .interrupted
+                updatePhase = .failed
+                return
+            }
+
+            updateProgress.reset(total: package.size, received: package.size ?? 0)
+            updatePhase = .verifying
+            await verifyStoredUpdate(package)
+        } catch {
+            updateFailure = .verification(error.localizedDescription)
+            updatePhase = .failed
+        }
+    }
+
+    /// 重开或服务安装失败后离线复核完整包，复核期间退出保留原始文件。
+    /// - Parameter package: 上次通过传输校验的任务。
+    private func verifyStoredUpdate(_ package: UpdatePackage) async {
+        do {
+            try await UpdateStore.verify(package)
+            updatePackage = package
+            if updatePhase == .verifying {
+                updatePhase = .ready
+            }
+        } catch {
+            guard !quitting else {
+                return
+            }
+
+            updateNotice = invalidateUpdatePackage(package)
+            updateInfo = nil
+            updateFailure = .verification(error.localizedDescription)
+            updatePhase = .failed
+        }
+    }
+
+    /// 先撤销安装入口，文件受锁时仍向用户报告清理情况。
+    /// - Parameter package: 已确认不可继续安装的更新包。
+    /// - Returns: 清理失败的提示，成功时为空。
+    private func invalidateUpdatePackage(_ package: UpdatePackage) -> String {
+        updatePackage = nil
+        serviceUpdateWarning = nil
+
+        do {
+            try UpdateStore.discard(package.id)
+            return ""
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// 以当前运行包和脚本回执为准呈现更新结果：成功时仅作轻量提示，失败时展开恢复弹窗。
+    /// - Parameter result: 已在本次启动消费的交接结果。
+    private func presentInstallResult(_ result: InstallResult) {
+        if let warning = result.cleanupWarning, !warning.isEmpty, !updateNotice.contains(warning) {
+            updateNotice += (updateNotice.isEmpty ? "" : " ") + warning
+        }
+
+        // consumeResult 已核实当前运行包即为目标新版主程序，open_failed 同样代表新版已正常打开运行。
+        if result.installed {
+            showUpdateToast("已更新至 v\(result.actualVersion)")
+            if busy {
+                startupUpdateMessage = result.summary
+                return
+            }
+
+            if message.isEmpty && serviceError.isEmpty && !recoveryNeeded {
+                setMessage(result.summary)
+            }
+            return
+        }
+
+        updateVisible = true
+
+        // 旧版重开时只有通过本地复核才提供重试安装，回滚失败则保留备份位置供人工处理。
+        var reason = result.summary
+        if let backup = result.backupURL {
+            reason += " 旧版副本位于 \(backup.path)。"
+        }
+        let action: UpdateInstallError
+        if result.status == .rollbackFailed || result.status == .differentBundle {
+            action = .manualInstall(reason + " 请核对应用位置，必要时从发布页手动安装。")
+        } else if updatePackage != nil {
+            action = .retry(reason)
+        } else {
+            let invalid = updateFailure?.reason ?? ""
+            action = .redownload(reason + invalid + " 请重新检查更新。")
+        }
+
+        updateFailure = .installation("上次更新未完成", action)
+        updatePhase = .failed
+    }
+
+    /// 启动检查和手动检查共享一次发布查询，普通前台操作不会阻止检查。
+    /// - Parameter manual: 用户主动触发时为 true，需要绕过自动节流并显示结果。
+    func checkForUpdates(manual: Bool) {
+        guard !registeringService, !updatePhase.installingUpdate, !quitting, updateBlockReason.isEmpty else {
+            return
+        }
+
+        // 复核期间只登记用户意图。发布查询必须在恢复结束后发起，防止覆盖本地结果。
+        if restoringUpdate {
+            if manual {
+                checkingUpdate = true
+            }
+            return
+        }
+
+        // 设置菜单可主动刷新已有发布；传输期间只能返回当前任务。重建窗口不重复弹出。
+        if updatePhase.transferring {
+            if manual {
+                showUpdate()
+            }
+            return
+        }
+
+        // 已经联网时只登记手动请求，由同一任务展示一次结果。
+        if manual && !checkingUpdate {
+            clearUpdateToast()
+            checkingUpdate = true
+        }
+
+        guard updateCheckTask == nil else {
+            return
+        }
+
+        let id = UUID()
+        let reveal = updatePhase == .idle
+        updateCheckID = id
+        updateCheckTask = Task {
+            var reply = await backendReply(["op": "check_update", "force": manual], terminateOnCancel: true)
+            guard updateCheckID == id, !registeringService, !quitting else {
+                return
+            }
+
+            // 自动检查被节流时还没有联网，补发一次手动请求即可。
+            if !manual && checkingUpdate && reply["skipped"] as? Bool == true {
+                reply = await backendReply(["op": "check_update", "force": true], terminateOnCancel: true)
+                guard updateCheckID == id, !registeringService, !quitting else {
+                    return
+                }
+            }
+
+            let hasManualRequest = checkingUpdate
+            updateCheckID = nil
+            updateCheckTask = nil
+            checkingUpdate = false
+            if !updatePhase.transferring && !updatePhase.installingUpdate {
+                presentUpdateCheck(reply, manual: hasManualRequest, reveal: reveal)
+            }
+        }
+    }
+
+    /// 撤销当前检查并等待内置 Python 退出，迟到的结果不再更新界面。
+    func cancelUpdateCheck() async {
+        guard let task = updateCheckTask else {
+            return
+        }
+
+        // 先撤销归属，再让 backendReply 终止进程并读完管道。
+        updateCheckID = nil
+        updateCheckTask = nil
+        checkingUpdate = false
+        retryingInterrupted = false
+        task.cancel()
+        await task.value
+    }
+
+    /// 展示可下载的新版，只有手动检查才反馈已是最新或失败原因。
+    /// - Parameters:
+    ///   - reply: 后端检查发布返回的 JSON 字典。
+    ///   - manual: 本次检查是否包含手动请求。
+    ///   - reveal: 检查开始时没有本地结果，允许自动展开新版详情。
+    private func presentUpdateCheck(_ reply: [String: Any], manual: Bool, reveal: Bool) {
+        let retry = retryingInterrupted
+        retryingInterrupted = false
+        let success = reply["ok"] as? Bool == true
+        let available = reply["available"] as? Bool
+
+        // 节流跳过也会返回 available=false，但没有 latest。安装回执同样不能证明当前版本最新。
+        let latest = success && available == false ? reply["latest"] as? String : nil
+        latestReleaseConfirmed = latest != nil && updatePackage == nil
+
+        if success, available == true, let info: UpdateInfo = decode(reply) {
+            reconcileRelease(info, manual: manual, reveal: reveal, retry: retry)
+            return
+        }
+
+        if let latest {
+            clearWithdrawnRelease()
             guard manual else {
                 return
             }
 
-            if reply["ok"] as? Bool == true {
-                let current = reply["current"] as? String ?? UpdateSource.currentVersion
-                let latest = reply["latest"] as? String ?? current
-                updatePrompt = .result(UpdateCheckResult(title: "已是最新版本",
-                    detail: "当前版本 v\(current)，GitHub 上的最新发布为 v\(latest)。"))
-                return
-            }
-
-            updatePrompt = .result(UpdateCheckResult(title: "检查更新失败",
-                detail: reply["error"] as? String ?? "检查更新失败，请稍后重试。"))
+            let current = reply["current"] as? String ?? UpdateSource.currentVersion
+            updateCheckResult = UpdateCheckResult(title: "已是最新版本",
+                detail: "当前版本 v\(current)，GitHub 上的最新发布为 v\(latest)。")
+            return
         }
 
-        if !manual {
-            autoUpdateCheckTask = task
+        if manual {
+            updateCheckResult = UpdateCheckResult(title: "检查更新失败",
+                detail: reply["error"] as? String ?? "GitHub 发布数据格式无效，请前往发布页查看。")
         }
     }
 
-    /// 停止连接、下载并校验 dmg，再交给 update.sh 在应用退出后替换并重新打开。
-    func installUpdate(_ info: UpdateInfo) {
-        guard !busy else { return }
-        let bundle = Bundle.main.bundleURL
-        // 同时核对父目录与应用包自身可写，防止替换后无法删除旧包导致自更新中断。
-        guard FileManager.default.isWritableFile(atPath: bundle.deletingLastPathComponent().path),
-              FileManager.default.isWritableFile(atPath: bundle.path),
-              let script = Bundle.main.resourceURL?.appendingPathComponent("update.sh") else {
-            if let page = URL(string: info.page) { NSWorkspace.shared.open(page) }
-            setMessage("当前位置没有写入权限，已打开下载页，请手动安装新版本。")
+    /// 正式发布被撤回时撤销下载和重试入口，保留已校验的本地包与待查看的安装结论。
+    private func clearWithdrawnRelease() {
+        guard updatePackage == nil else {
             return
         }
-        busy = true
-        error = false
-        Task {
-            if running || !stateKnown {
-                setMessage("正在停止连接…")
-                let stopped = await backendReply(["op": "stop"])
-                guard stopped["ok"] as? Bool == true, stopped["running"] as? Bool != true else {
-                    busy = false; error = true
-                    setMessage(stopped["error"] as? String ?? "无法停止连接，已取消更新。")
-                    return
+
+        updateInfo = nil
+        if let interruptedPackage {
+            updateNotice += invalidateUpdatePackage(interruptedPackage)
+            self.interruptedPackage = nil
+        }
+
+        guard updatePhase == .available || updatePhase == .failed else {
+            return
+        }
+        if case .installation(let title, let action) = updateFailure {
+            if case .redownload(let reason) = action {
+                updateFailure = .installation(title, .manualInstall(reason + " 当前暂无可下载的新版。"))
+            }
+            return
+        }
+
+        updateFailure = nil
+        updatePhase = .idle
+        hideUpdate()
+    }
+
+    /// 将有效发布与本地包对照，失效时撤销旧包，不用启动检查覆盖刚核对的安装结果。
+    /// - Parameters:
+    ///   - info: 本次查询获得的完整发布凭据。
+    ///   - manual: 用户是否等待检查结果。
+    ///   - reveal: 启动时是否没有其他待展示的结果。
+    ///   - retry: 本次查询是否来自中断后的明确重新下载操作。
+    private func reconcileRelease(_ info: UpdateInfo, manual: Bool, reveal: Bool, retry: Bool) {
+        // idle 态可能持有上次更新遗留的文件清理告警，自动检查发现新版时一并保留。
+        var notice = updatePhase == .idle ? updateNotice : ""
+        if let package = updatePackage {
+            let replaced = package.version == info.latest && package.sha256 != info.sha256
+            guard replaced || UpdateInstaller.isNewer(info.latest, than: package.version) else {
+                if manual {
+                    updateCheckResult = UpdateCheckResult(title: "发现新版本 v\(info.latest)",
+                        detail: "已下载 v\(package.version)，可从右上角点击「重启使用新版本」完成更新。")
+                }
+                return
+            }
+
+            notice = replaced ? "发布方已更换同版本的更新包，请重新下载。" : "已发现更高版本，旧更新包已失效。"
+            notice += invalidateUpdatePackage(package)
+        }
+
+        // 恢复中断只接受用户这一次重试授权。版本或摘要变化后必须先展示新的发布信息。
+        if let interruptedPackage, manual {
+            if retry && interruptedPackage.version == info.latest && interruptedPackage.sha256 == info.sha256 {
+                startUpdate(info)
+                return
+            }
+
+            notice += invalidateUpdatePackage(interruptedPackage)
+            self.interruptedPackage = nil
+        }
+
+        // 启动时加入的手动检查也可能晚于失败回执返回。先保留失败详情，再从详情进入新发布。
+        if case .installation(let title, let action) = updateFailure, !manual || updateVisible {
+            if case .retry(let reason) = action {
+                updateFailure = .installation(title, .redownload(reason))
+            }
+            updateInfo = info
+            updateNotice += notice
+            if manual {
+                updateCheckResult = UpdateCheckResult(title: "发现新版本 v\(info.latest)",
+                    detail: "请先查看本次更新结果，再从更新入口查看新版详情。")
+            }
+            return
+        }
+
+        // 启动检查不能把中断或校验失败变成一次新的下载邀请。
+        guard manual || updatePhase != .failed else {
+            return
+        }
+
+        updateInfo = info
+        updateFailure = nil
+        updateNotice = notice
+        updatePhase = .available
+        if manual || reveal {
+            showUpdate()
+        }
+    }
+
+    /// 工具栏优先返回现有任务；没有待办时才发起一次手动检查。
+    func showUpdate() {
+        if updatePhase == .idle {
+            checkForUpdates(manual: true)
+            return
+        }
+
+        updateVisible = true
+    }
+
+    /// 收起详情不取消传输，同时保留主界面 idle 态的清理告警与失败详情提示。
+    func hideUpdate() {
+        guard !updatePhase.installingUpdate else {
+            return
+        }
+
+        updateVisible = false
+        if updatePhase != .failed && updatePhase != .idle {
+            updateNotice = ""
+        }
+    }
+
+    /// 启动本次发布独占的传输。下载与网络配置操作不共用 busy。
+    /// - Parameter info: 同一次发布检查取得的版本、地址、大小和摘要。
+    func startUpdate(_ info: UpdateInfo) {
+        guard !quitting, !restoringUpdate, updateBlockReason.isEmpty else {
+            return
+        }
+        guard !registeringService else {
+            updateNotice = "正在安装网络服务，请稍后再下载。"
+            return
+        }
+        guard !updatePhase.transferring, !updatePhase.installingUpdate, updatePackage == nil else {
+            return
+        }
+
+        // 先切换到等待响应，不能让子进程启动或首块读取决定反馈时机。
+        let id = UUID()
+        updateID = id
+        updateInfo = info
+        updateFailure = nil
+        updateNotice = ""
+        clearUpdateToast()
+        updateProgress.reset(total: info.size)
+        updatePhase = .connecting
+        updateVisible = true
+
+        // 用户可能刚点下载就退出，创建子进程前必须已有可恢复的目标记录。
+        let target = UpdatePackage(id: id, version: info.latest, sha256: info.sha256, size: info.size)
+        do {
+            try UpdateStore.save(target, ready: false)
+            interruptedPackage = nil
+        } catch {
+            updateID = nil
+            updateFailure = .download(error.localizedDescription)
+            updatePhase = .failed
+            return
+        }
+
+        updateTask = Task {
+            defer {
+                if updateID == id {
+                    updateID = nil
+                    updateTask = nil
                 }
             }
-            setMessage("正在下载 v\(info.latest)…")
-            let reply = await backendReply(["op": "download_update", "url": info.url, "sha256": info.sha256, "version": info.latest])
-            guard reply["ok"] as? Bool == true, let dmg = reply["path"] as? String else {
-                busy = false; error = true
-                setMessage(reply["error"] as? String ?? "下载更新失败。")
-                return
-            }
-            // 替换期间旧应用包会被移走，先把脚本复制到临时目录再运行。
-            let runner = FileManager.default.temporaryDirectory.appendingPathComponent("static-exit-update-\(UUID().uuidString).sh")
+
+            await cancelUpdateCheck()
             do {
-                try FileManager.default.copyItem(at: script, to: runner)
-                let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/bin/sh")
-                task.arguments = [runner.path, String(ProcessInfo.processInfo.processIdentifier), dmg, bundle.path]
-                task.standardOutput = FileHandle.nullDevice
-                task.standardError = FileHandle.nullDevice
-                try task.run()
+                try Task.checkCancellation()
+                let package = try await UpdateTransfer.run(info, id: id) { event in
+                    guard self.updateID == id, self.updatePhase.canCancel, let bytes = event.received else {
+                        return
+                    }
+
+                    if event.kind == .verifying {
+                        self.updateProgress.reset(total: event.total, received: bytes)
+                        self.updatePhase = .verifying
+                        return
+                    }
+
+                    self.updateProgress.receive(bytes, total: event.total)
+                    if self.updatePhase == .connecting {
+                        self.updatePhase = .downloading
+                    }
+                }
+
+                // 进程退出和主线程接收结果之间仍可能点取消，最后一次核对后同步发布。
+                guard updateID == id, !quitting, !Task.isCancelled, updatePhase == .verifying else {
+                    try UpdateStore.discard(id, keepingRecord: true)
+                    throw CancellationError()
+                }
+
+                do {
+                    try UpdateStore.publish(package)
+                } catch {
+                    try UpdateStore.discard(id, keepingRecord: true)
+                    throw error
+                }
+
+                updatePackage = package
+                updateProgress.reset(total: package.size, received: package.size ?? 0)
+                updatePhase = .ready
             } catch {
-                busy = false; self.error = true
-                setMessage("无法启动更新程序。")
+                guard updateID == id else {
+                    return
+                }
+
+                updateProgress.stopSampling()
+                // 主动取消后立刻退出仍按取消处理；普通退出保留中断标记，重开时不自动重试。
+                guard !quitting || updatePhase == .cancelling else {
+                    return
+                }
+
+                do {
+                    try UpdateStore.clearRecord(id)
+                } catch {
+                    updateFailure = .download(error.localizedDescription)
+                    updatePhase = .failed
+                    return
+                }
+
+                // run 已清理本次文件后，原错误排队回主线程期间仍可能接受取消。清理本身失败时必须提示。
+                if updatePhase == .cancelling, (error as? UpdateTransferError)?.code != "cleanup" {
+                    finishCancellation()
+                    return
+                }
+
+                let reason = error.localizedDescription
+                updateFailure = updatePhase == .verifying ? .verification(reason) : .download(reason)
+                updatePhase = .failed
+            }
+        }
+    }
+
+    /// 取消仅在等待响应或接收字节时生效，进程和管道收尾前不开放重试。
+    func cancelDownload() {
+        guard !quitting, updatePhase.canCancel else {
+            return
+        }
+
+        updatePhase = .cancelling
+        updateProgress.stopSampling()
+        updateTask?.cancel()
+    }
+
+    /// 展示 4 秒自动消失的底部更新提示浮层，后一次提示覆盖前一次计时。
+    /// - Parameter text: 展示给用户的简短完成或取消提示。
+    private func showUpdateToast(_ text: String) {
+        updateToastTask?.cancel()
+        updateToast = text
+
+        updateToastTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled {
+                updateToast = ""
+            }
+        }
+    }
+
+    /// 立即收起底部更新提示浮层并取消其自动隐藏计时。
+    private func clearUpdateToast() {
+        updateToastTask?.cancel()
+        updateToastTask = nil
+        if !updateToast.isEmpty {
+            updateToast = ""
+        }
+    }
+
+    /// 在临时包清理成功后显示独立的取消反馈，不覆盖网络操作结果。
+    private func finishCancellation() {
+        updateVisible = false
+        updatePhase = .idle
+        updateInfo = nil
+        showUpdateToast("已取消下载")
+    }
+
+    /// 安装可重试时先回到确认页；失效包重新下载，离线恢复时先取最新发布凭据。
+    func retryUpdate() {
+        guard !quitting, !registeringService, !restoringUpdate, !checkingUpdate else {
+            return
+        }
+
+        if case .installation(_, .retry) = updateFailure, updatePackage != nil {
+            updateFailure = nil
+            updateNotice = ""
+            updatePhase = .ready
+            return
+        }
+
+        if interruptedPackage != nil {
+            retryingInterrupted = true
+            hideUpdate()
+            checkForUpdates(manual: true)
+            return
+        }
+
+        if let info = updateInfo {
+            if case .installation = updateFailure {
+                updateFailure = nil
+                updatePhase = .available
                 return
             }
-            setMessage("正在安装 v\(info.latest)，应用将自动重新打开…")
-            NSApplication.shared.terminate(nil)
+
+            startUpdate(info)
+            return
         }
+
+        hideUpdate()
+        checkForUpdates(manual: true)
+    }
+
+    /// 仅接受当前就绪窗口的显式授权，前台操作结束后不会自动重试。
+    func confirmInstall() {
+        guard !quitting, !restoringUpdate, updateBlockReason.isEmpty,
+              updateVisible, updatePhase == .ready, let package = updatePackage else {
+            return
+        }
+        guard !registeringService, !busy else {
+            updateNotice = registeringService ? "正在安装网络服务，请稍后再重启更新。" : "当前操作尚未完成，请稍后再重启"
+            return
+        }
+
+        // 进入互斥区并让旧的状态查询失效，不能再调用带 busy 守卫的 call。
+        busy = true
+        activity = "正在重启并更新应用…"
+        operationVersion += 1
+        stopAutoStatusPolling()
+        cancelSilentVerification()
+        updateNotice = ""
+        updatePhase = .preparing
+
+        Task {
+            await cancelUpdateCheck()
+            var staged: PreparedUpdate?
+            do {
+                guard !recoveryNeeded else {
+                    throw UpdateInstallError.retry("请先在主界面处理「上次配置操作尚未恢复完成」，再重试安装。")
+                }
+
+                // 挂载和验签可能耗时，停连前重新核对正在运行的应用身份。
+                let prepared = try await UpdateInstaller.prepare(package, target: Bundle.main.bundleURL)
+                staged = prepared
+                guard !isRunningReplacedAppBundle() else {
+                    throw UpdateInstallError.manualInstall("当前应用已被替换，请重新打开应用或从发布页手动安装。")
+                }
+
+                updatePhase = .stopping
+                let stopped = await backendReply(["op": "stop_for_update"])
+                guard stopped["ok"] as? Bool == true, stopped["state_known"] as? Bool == true,
+                      stopped["running"] as? Bool == false else {
+                    throw UpdateInstallError.retry(stopped["error"] as? String ?? "无法确认连接已停止，请刷新后重试安装。")
+                }
+
+                // 收到脚本确认前仍由本进程负责撤销记录和暂存，失败时与停连失败共用清理路径。
+                apply(stopped, forOp: "stop_for_update")
+                updatePhase = .installing
+                try await Task.detached(priority: .userInitiated) {
+                    try UpdateInstaller.handoff(prepared)
+                }.value
+
+                updateHandedOff = true
+                NSApplication.shared.terminate(nil)
+            } catch {
+                let failure = error as? UpdateInstallError ?? .retry("安装更新失败，请重试安装。")
+                await finishInstallFailure(failure, staged: staged)
+            }
+        }
+    }
+
+    /// 释放未交接的副本，按实际连接状态恢复主界面和原有后台检查。
+    /// - Parameters:
+    ///   - failure: 安装错误及可采取的下一步。
+    ///   - staged: 预检成功但脚本尚未接收的交接记录和副本，预检失败时为空。
+    private func finishInstallFailure(_ failure: UpdateInstallError, staged: PreparedUpdate?) async {
+        let title: String
+        switch updatePhase {
+        case .stopping: title = "未能确认连接已停止"
+        case .installing: title = "连接已停止，启动安装失败"
+        default: title = "安装预检未通过"
+        }
+
+        // 清理副本可能需要删除较多文件。有效的 DMG 保留，避免临时失败后重复下载。
+        do {
+            if let staged {
+                try await Task.detached { try UpdateInstaller.discard(staged) }.value
+            }
+            if case .redownload = failure, let package = updatePackage {
+                updatePackage = nil
+                updateInfo = nil
+                try UpdateStore.discard(package.id)
+            }
+        } catch {
+            updateNotice = error.localizedDescription
+        }
+
+        let status = await backendReply(["op": "status"])
+        if status["ok"] as? Bool == true {
+            apply(status, forOp: "status")
+        } else {
+            markStateUnknown(status["error"] as? String)
+        }
+
+        updateFailure = .installation(title, failure)
+        updatePhase = .failed
+        busy = false
+        reconcileAutoStatusPolling()
+        reconcileSilentVerification()
+        flushPendingLinkStatusSync()
+    }
+
+    /// 退出决定只等待正在使用更新文件或检查缓存的任务，不等待已交接的替换脚本。
+    fileprivate var hasUpdateWork: Bool {
+        updateTask != nil || updateCheckTask != nil || restoreTask != nil
+    }
+
+    /// 彻底退出时结束在途检查、下载或首次校验，等待子进程及其文件清理完成。
+    func finishUpdateForQuit() async {
+        guard !updateHandedOff, !updatePhase.installingUpdate, !registeringService else {
+            return
+        }
+
+        // 复核只读已就绪的文件。首次校验仍由下载任务持有，取消后按该 ID 清理半包。
+        quitting = true
+        updateTask?.cancel()
+        await cancelUpdateCheck()
+        await updateTask?.value
+        await restoreTask?.value
     }
 
     /// 执行前台操作，按当前连接状态接收结果。
@@ -1167,6 +1870,11 @@ struct VerifiedExitKey: Equatable {
         Task {
             let beganAt = ProcessInfo.processInfo.systemUptime
             let result = await backendReply(request)
+            // 首次启动 status 返回时一次性消费更新成功文案，避免失败或后续手动刷新串用。
+            let startupSummary = op == "status" ? startupUpdateMessage : ""
+            if op == "status" {
+                startupUpdateMessage = ""
+            }
             checking = false
 
             let succeeded = result["ok"] as? Bool == true
@@ -1239,7 +1947,10 @@ struct VerifiedExitKey: Equatable {
                     error = false
                 }
 
-                setMessage(preservedMessage ?? (result["message"] as? String ?? ""))
+                let backendMessage = result["message"] as? String ?? ""
+                let fallbackMessage = backendMessage.isEmpty && serviceError.isEmpty && !recoveryNeeded
+                    ? startupSummary : backendMessage
+                setMessage(preservedMessage ?? fallbackMessage)
             }
 
             if op == "start" {
@@ -2327,18 +3038,23 @@ struct PanelButtonStyle: ButtonStyle {
     var kind: Kind = .secondary
     var height: CGFloat = 36
     var radius: CGFloat = 10
+    var primaryFill: Color = Palette.accent
     @Environment(\.isEnabled) private var isEnabled
 
+    /// 按主次级别和按压状态绘制面板按钮，主按钮可单独指定白字下的背景色。
+    /// - Parameter configuration: SwiftUI 提供的标签和按压状态。
+    /// - Returns: 含按钮底色、边框和点击区域的控件。
     func makeBody(configuration: Configuration) -> some View {
         let large = kind == .primary || kind == .danger
         let foreground: Color, background: Color, stroke: Color
         switch kind {
-        case .primary: (foreground, background, stroke) = (.white, Palette.accent, .clear)
+        case .primary: (foreground, background, stroke) = (.white, primaryFill, .clear)
         case .secondary: (foreground, background, stroke) = (Palette.text, Palette.surface, Palette.border)
         case .tinted: (foreground, background, stroke) = (Palette.accentText, Palette.accentSoft, .clear)
         case .danger: (foreground, background, stroke) = (Palette.danger, Palette.dangerSoft, Palette.dangerBorder)
         case .ghost: (foreground, background, stroke) = (Palette.text2, .clear, .clear)
         }
+
         return configuration.label
             .font(.system(size: large ? 14 : 12, weight: large || kind == .tinted ? .semibold : .medium))
             .padding(.horizontal, kind == .ghost ? 8 : (large ? 18 : 13)).frame(height: height)
@@ -2702,6 +3418,7 @@ struct ContentView: View {
         .receive(on: DispatchQueue.main)
 
     @ObservedObject var model: Model
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var profileReferenceDate = Date()
     @State private var search = ""
@@ -2822,13 +3539,32 @@ struct ContentView: View {
         return profileSaved && model.relay == model.activeRelay
     }
 
+    /// 自动检查可能在编辑或确认操作期间返回，等待现有窗口收起再展示结果。
+    private var presentingEditor: Bool {
+        adding || editing != nil || addingSubscription || editingWhitelist || editingRelayOnlyTargets ||
+        editingRouteExclude || confirming || restoring || migrating || targetSubscription != nil ||
+        subscriptionToDelete != nil || profileToDelete != nil || purging || languageTarget != nil || nodePickerOpen ||
+        model.serviceUpdateWarning != nil
+    }
+
     var body: some View {
+        let showingUpdate = model.updateVisible && !presentingEditor
         HStack(spacing: 0) {
             sidebar.frame(width: 248)
             Rectangle().fill(Palette.border).frame(width: 1)
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
                     header
+                        .alert(item: $model.serviceUpdateWarning) { package in
+                            Alert(title: Text("安装网络服务后需要重新下载更新"),
+                                  message: Text("安装成功后会清除已下载的 v\(package.version) 更新包。是否继续安装网络服务？"),
+                                  primaryButton: .cancel(Text("取消")),
+                                  secondaryButton: .default(Text("继续安装")) { model.registerService(approvedPackage: package.id) })
+                        }
+                    if !model.updateBanner.isEmpty {
+                        Label(model.updateBanner, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(Palette.warning).textSelection(.enabled)
+                    }
                     if model.appBundleReplaced {
                         replacedAppNotice
                     } else if !model.serviceReady {
@@ -2845,19 +3581,34 @@ struct ContentView: View {
         }
         .foregroundStyle(Palette.text)
         .frame(minWidth: 1000, minHeight: 720)
-        .task { model.load(); model.checkForUpdates(manual: false) }
-        .alert(item: $model.updatePrompt) { prompt in
-            switch prompt {
-            case .available(let info):
-                return Alert(title: Text("发现新版本 v\(info.latest)"),
-                             message: Text(String(info.notes.prefix(600)) + "\n\n更新会先停止当前连接；完成后需在应用中重新安装一次网络服务。"),
-                             primaryButton: .default(Text("立即更新")) { model.installUpdate(info) },
-                             secondaryButton: .cancel(Text("稍后")))
-            case .result(let result):
-                return Alert(title: Text(result.title), message: Text(result.detail),
-                             primaryButton: .default(Text("好")),
-                             secondaryButton: .default(Text("在 GitHub 查看")) { NSWorkspace.shared.open(UpdateSource.releasesPage) })
+        .disabled(showingUpdate)
+        .accessibilityHidden(showingUpdate)
+        .blur(radius: showingUpdate ? 2.5 : 0)
+        .overlay {
+            if showingUpdate {
+                Palette.dynamic(0x1F2B43, 0x00040E).opacity(colorScheme == .dark ? 0.46 : 0.18)
+                UpdateSheet(model: model)
             }
+        }
+        .overlay(alignment: .bottom) {
+            if !model.updateToast.isEmpty {
+                Label(model.updateToast, systemImage: "checkmark.circle")
+                    .foregroundStyle(Palette.success).padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3).padding(.bottom, 17)
+                    .allowsHitTesting(false)
+            }
+        }
+        .task {
+            model.load()
+            await model.restoreUpdateOnce()
+        }
+        .onDisappear { model.hideUpdate() }
+        .alert(item: Binding(get: { presentingEditor ? nil : model.updateCheckResult },
+                             set: { model.updateCheckResult = $0 })) { result in
+            Alert(title: Text(result.title), message: Text(result.detail),
+                  primaryButton: .default(Text("好")),
+                  secondaryButton: .default(Text("在 GitHub 查看")) { NSWorkspace.shared.open(UpdateSource.releasesPage) })
         }
         .onChange(of: scenePhase) { _, phase in model.setSceneActive(phase == .active) }
         .onChange(of: model.prewarmKey) { _, _ in model.prewarm() }
@@ -3060,16 +3811,16 @@ struct ContentView: View {
             Spacer()
             Button { model.load() } label: { Label("刷新", systemImage: "arrow.clockwise") }
                 .buttonStyle(PanelButtonStyle(kind: .secondary, height: 38)).disabled(model.busy)
-            Button { model.checkForUpdates(manual: true) } label: {
-                Label(model.checkingUpdate ? "检查中…" : "检查更新", systemImage: "arrow.down.circle")
-            }
-                .buttonStyle(PanelButtonStyle(kind: .secondary, height: 38)).disabled(model.checkingUpdate)
-                .help("当前版本 v\(UpdateSource.currentVersion)，从 GitHub Releases 检查新版本")
+            UpdateToolbarButton(model: model)
             Menu {
-                Button(model.checkingUpdate ? "正在检查更新…" : "检查更新…") { model.checkForUpdates(manual: true) }.disabled(model.checkingUpdate)
+                Button(model.updatePhase.transferring && !model.restoringUpdate ? "查看更新进度…" : (model.checkingUpdate ? "正在检查更新…" : "检查更新…")) {
+                    model.checkForUpdates(manual: true)
+                }.disabled(model.checkingUpdate || model.registeringService || model.updatePhase.installingUpdate ||
+                           !model.updateBlockReason.isEmpty)
                 Button("在 GitHub 查看发布记录") { NSWorkspace.shared.open(UpdateSource.releasesPage) }
                 if model.serviceReady {
-                    Button("重新安装网络服务") { model.registerService() }.disabled(model.running || !model.stateKnown || model.busy)
+                    Button("重新安装网络服务") { model.registerService() }
+                        .disabled(model.running || !model.stateKnown || model.busy || !model.updateBlockReason.isEmpty)
                 }
             } label: {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 14, weight: .medium))
@@ -3112,6 +3863,7 @@ struct ContentView: View {
         return notice(icon: "lock.shield", title: model.serviceLabel, detail: [detail], action: action) {
             model.registerService()
         }
+        .disabled(!model.updateBlockReason.isEmpty)
     }
 
     private var recoveryNotice: some View {
@@ -4470,8 +5222,37 @@ struct AddView: View {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: Model?
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// 拦截菜单、系统及安装脚本交接触发的退出，同一次异步退出只向 AppKit 回复一次。
+    /// - Parameter sender: 正在请求退出的应用。
+    /// - Returns: 已交接或无在途任务时立即退出，安装决策中拒绝退出，取消任务时延迟退出。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, !model.updateHandedOff else {
+            return .terminateNow
+        }
+        guard !model.updatePhase.installingUpdate, !model.registeringService else {
+            return .terminateCancel
+        }
+        if model.quitting {
+            return .terminateLater
+        }
+        guard model.hasUpdateWork else {
+            return .terminateNow
+        }
+
+        // 在让出主线程前标记退出，排队中的末块回调不能抢先发布安装包。
+        model.quitting = true
+        Task {
+            await model.finishUpdateForQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+
+        return .terminateLater
+    }
 
     /// 用户已在系统设置放行本应用；清除包内其余文件的下载隔离标记，避免内置 Python 和内核再被逐个拦截。
     /// 隔离标记不属于签名内容；应用位于只读位置时静默失败。
@@ -4490,7 +5271,9 @@ struct ManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = Model()
     var body: some Scene {
-        Window("静态出口管理器 · 个人版", id: "main") { ContentView(model: model) }
+        Window("静态出口管理器 · 个人版", id: "main") {
+            ContentView(model: model).onAppear { delegate.model = model }
+        }
             .defaultSize(width: 1180, height: 880)
             .windowResizability(.contentMinSize)
             .commands {

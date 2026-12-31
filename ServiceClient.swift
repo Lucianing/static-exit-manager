@@ -102,7 +102,7 @@ func userStandaloneDataURL() -> URL {
         .appendingPathComponent("Library/Application Support/StaticExitManager/standalone", isDirectory: true)
 }
 
-/// 在特权服务安装成功后，以当前用户身份清理旧运行态与校验缓存，保留订阅、静态 IP、设置与备份。
+/// 在特权服务安装成功后清理旧运行态、校验缓存及旧版命名的安装包，保留用户配置与备份。
 private func cleanStaleUserRuntimeState() {
     let manager = FileManager.default
     let standaloneDir = userStandaloneDataURL()
@@ -127,10 +127,11 @@ private func cleanStaleUserRuntimeState() {
         }
     }
 
-    let updatesDir = standaloneDir.appendingPathComponent("updates", isDirectory: true)
-    if let updates = try? manager.contentsOfDirectory(at: updatesDir, includingPropertiesForKeys: nil) {
-        for item in updates where item.pathExtension == "dmg" {
-            try? manager.removeItem(at: item)
+    // 新版只由管理器按重装前确认过的任务 ID 清理。此处兼容旧版固定文件名，保留回执和无关 DMG。
+    if let updates = try? manager.contentsOfDirectory(at: UpdateStore.directory, includingPropertiesForKeys: nil) {
+        let legacyName = #"^StaticExitManager-[0-9]+(?:\.[0-9]+){0,3}-arm64\.dmg\z"#
+        for item in updates where item.lastPathComponent.range(of: legacyName, options: .regularExpression) != nil {
+            unlink(item.path)
         }
     }
 }
