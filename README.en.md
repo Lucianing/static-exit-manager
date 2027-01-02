@@ -49,7 +49,7 @@ Many services judge account risk by IP address, and switching IPs too often can 
 **Hassle-free**
 - Takes over system traffic and DNS only while connected, and fully restores them afterwards. Permanent system proxy and DNS settings are never changed.
 - If a switch fails, the last working configuration is restored automatically.
-- Built-in update check (one-click manual check in the toolbar, linked to GitHub Releases): preview Markdown release notes, download and verify in the background with live progress while keeping your current connection active, and click "重启使用新版本" (Restart to Use New Version) to verify signature and switch.
+- Built-in update check (one-click manual check in the toolbar, linked to GitHub Releases): automatically matches the installer for your Mac's architecture (Apple Silicon / Intel), previews Markdown release notes, downloads and verifies in the background with live progress while keeping your current connection active, and checks SHA-256, code signature, and architecture before switching when you click "重启使用新版本" (Restart to Use New Version).
 
 ## Requirements
 
@@ -60,7 +60,7 @@ Nothing else to install: no Python, Clash or other software is needed.
 
 ## Installation
 
-1. Download the installer matching your Mac from [Releases](../../releases/latest):
+1. Download the installer matching your Mac's chip (check Apple menu  → About This Mac) from [Releases](../../releases/latest):
    - Apple Silicon (M-series): `StaticExitManager-<version>-arm64.dmg`
    - Intel: `StaticExitManager-<version>-x86_64.dmg`
 2. Open the dmg and drag the app into Applications.
@@ -96,6 +96,24 @@ Applying changes while connected can interrupt downloads or SSH sessions. If ver
 - Overseas UDP and public IPv6 are blocked (except for allowlisted destinations) so they cannot bypass the static exit.
 - Only Clash/Mihomo YAML subscriptions that contain a `proxies` list are supported.
 - There is no kill switch if the connection drops.
+
+## Build from source
+
+This repository ships both Apple Silicon (`arm64`) and Intel (`x86_64`) Mihomo core archives (`vendor/mihomo-*.gz`). Building locally requires Xcode Command Line Tools and [uv](https://docs.astral.sh/uv/):
+
+```zsh
+# First time only: install standalone Python 3.12 for the current machine
+uv python install 3.12
+
+# Build for the current machine's architecture (arm64 or x86_64) and install to /Applications
+./build.sh
+
+# Package a DMG for the current architecture under dist/StaticExitManager-<version>-<arch>.dmg
+./make_dmg.sh
+```
+
+- To install into a custom directory, run `./build.sh "$HOME/Applications"`.
+- To cross-build for the other architecture, install its standalone Python first (`uv python install cpython-3.12-macos-<aarch64|x86_64>`), then run `ARCH=arm64|x86_64 ./make_dmg.sh`.
 
 ## Third-party components
 

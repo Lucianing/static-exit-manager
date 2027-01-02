@@ -49,7 +49,7 @@
 **省心**
 - 连接期间临时接管系统流量和 DNS，断开后完全恢复，不改动永久的系统代理和 DNS 设置。
 - 切网、断网重连或系统休眠唤醒后自动恢复连接，清理死连接、自愈 TUN/DNS 并静默核验出口；切换失败会自动恢复上一次可用的配置。
-- 内置检查更新（顶栏一键手动检查，对接本仓库 GitHub 发布页）：支持 Markdown 发布说明预览、保持当前连接后台下载与实时进度展示，校验通过后点击「重启使用新版本」即可完成验签替换；重装网络服务时自动清理应用程序目录中的旧版冲突副本。
+- 内置检查更新（顶栏一键手动检查，对接本仓库 GitHub 发布页）：自动匹配当前 Mac 芯片架构（Apple Silicon / Intel）对应的安装包，支持 Markdown 发布说明预览、保持当前连接后台下载与实时进度展示，校验 SHA-256、签名与架构通过后点击「重启使用新版本」即可完成替换；重装网络服务时自动清理应用程序目录中的旧版冲突副本。
 
 ## 系统要求
 
@@ -60,7 +60,7 @@
 
 ## 安装
 
-1. 在 [Releases](../../releases/latest) 下载对应芯片的安装包：
+1. 在 [Releases](../../releases/latest) 下载与本机芯片一致的安装包（可在屏幕左上角「 → 关于本机」查看芯片或处理器）：
    - Apple Silicon（M 系列芯片）：`StaticExitManager-<版本>-arm64.dmg`
    - Intel 芯片：`StaticExitManager-<版本>-x86_64.dmg`
 2. 打开 dmg，把「静态出口管理器个人版」拖进「应用程序」。
@@ -96,6 +96,24 @@
 - 国外 UDP 和公网 IPv6 会被拦截（直连白名单内的除外），防止绕过静态出口。
 - 只支持带 `proxies` 列表的 Clash/Mihomo YAML 订阅。
 - 不提供断线锁网。
+
+## 从源码构建
+
+仓库已随代码提供 Apple Silicon（`arm64`）与 Intel（`x86_64`）两份 Mihomo 内核压缩包（`vendor/mihomo-*.gz`），本机构建需要 Xcode Command Line Tools 和 [uv](https://docs.astral.sh/uv/)：
+
+```zsh
+# 首次构建前安装本机架构对应的独立 Python 3.12
+uv python install 3.12
+
+# 自动按当前机器架构（arm64 或 x86_64）构建并安装到 /Applications
+./build.sh
+
+# 自动按当前机器架构生成安装包，输出到 dist/StaticExitManager-<版本>-<架构>.dmg
+./make_dmg.sh
+```
+
+- 如需安装到其他目录，可执行 `./build.sh "$HOME/Applications"`。
+- 如需跨架构构建，先执行 `uv python install cpython-3.12-macos-<aarch64|x86_64>` 安装目标架构 Python，再执行 `ARCH=arm64|x86_64 ./make_dmg.sh`。
 
 ## 第三方组件
 
