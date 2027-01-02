@@ -5323,14 +5323,17 @@ struct ContentView: View {
 
     /// 「使用静态 IP」跟随列表选择，关闭即仅用中转节点出口；在列表中点选静态 IP 也会自动开启。
     private var exitSettings: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let routeSummary = routeExcludeSummary
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text("出口设置").font(.system(size: 17, weight: .semibold))
                 Text("出口路由与环境一致性").font(.system(size: 13)).foregroundStyle(Palette.text3)
             }
-            // 五段式无空位布局：静态路由双列 -> 系统时区整行 -> 分流名单双列 -> 企业 VPN 整行 -> 末行 Chrome 语言整行。
-            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
+            // 四段式布局：静态路由双列 -> 分流名单双列 -> 绕过 TUN 与时区双列 -> 末行 Chrome 语言整行。
+            // 使用 VStack + 等宽 HStack 固定 50/50 中线，避免单侧长副标题撑偏另一列对齐。
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
                     settingRow("使用静态 IP",
                                detail: usingStatic ? (model.globalStatic ? "公网 TCP 默认经静态出口" : "国外 TCP 默认经静态出口，国内直连") : "已关闭，仅通过中转节点出口",
                                isOn: usingStatic, enabled: !locked && !(model.profiles.isEmpty && !usingStatic)) { setUsingStatic(!usingStatic) }
@@ -5340,61 +5343,38 @@ struct ContentView: View {
                                isOn: model.globalStatic, enabled: !locked && (usingStatic || model.globalStatic)) { model.setGlobalStatic(!model.globalStatic) }
                         .help("开启后国内公网 TCP 默认经静态 IP，仍保留直连和仅走中转规则。未命中直连的公网 UDP 会被拦截。")
                 }
-                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
-                GridRow {
+                Rectangle().fill(Palette.divider).frame(height: 1)
+                HStack(spacing: 0) {
+                    settingActionRow(
+                        "直连白名单",
+                        detail: model.directWhitelist.isEmpty ? "命中的网站与 IP 用本机网络直连，不经静态 IP 和中转节点" : "\(model.directWhitelist.count) 条 · " + model.directWhitelist.prefix(3).map { $0.hasPrefix("/") ? URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent : $0 }.joined(separator: "、") + (model.directWhitelist.count > 3 ? "…" : ""),
+                        buttonEnabled: !locked
+                    ) { editingWhitelist = true }
+                        .help("填入的域名（含子域名）、IP/网段与应用在所有模式下都直接使用本机网络，TCP 与 UDP 均放行，域名用国内 DNS 解析。")
+                    settingActionRow(
+                        "仅走中转",
+                        detail: "\(model.relayOnlyTargets.count) 条 · 跳过静态 IP，使用当前机场",
+                        buttonEnabled: !locked,
+                        accessibilityLabel: "编辑仅走中转名单"
+                    ) { editingRelayOnlyTargets = true }
+                        .help("仅对原本使用静态出口的目标生效，直连规则优先。")
+                }
+                Rectangle().fill(Palette.divider).frame(height: 1)
+                HStack(spacing: 0) {
+                    settingActionRow(
+                        "绕过 TUN · 企业 VPN",
+                        detail: routeSummary,
+                        detailColor: !model.routeExcludeError.isEmpty ? Palette.danger : (routeWarning ? Palette.warning : Palette.text2),
+                        buttonEnabled: !(model.busy || model.recoveryNeeded)
+                    ) { editingRouteExclude = true }
+                        .help("\(routeSummary)\n支持 VPN 网关完整域名、IPv4 地址和网段。仅指定的网关域名使用真实地址，其他域名仍按原配置解析。")
                     settingRow("时区跟随出口",
                                detail: model.appliedTimezone.isEmpty ? "系统时区与出口所在地保持一致" : "已设为 \(model.appliedTimezone)",
                                isOn: model.syncTimezone, enabled: !locked) { model.setSyncTimezone(!model.syncTimezone) }
-                        .gridCellColumns(2)
                         .help("开启后连接期间把系统时区设为出口 IP 所在地时区（暂停“自动设置时区”），刷新网页即可生效（个别长时间未重启的 Chrome 需重启）；菜单栏时钟也会随之改变。关闭、停止连接或重启电脑后恢复原设置。")
                 }
-                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
-                GridRow {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("直连白名单").font(.system(size: 13, weight: .semibold))
-                            Text(model.directWhitelist.isEmpty ? "命中的网站与 IP 用本机网络直连，不经静态 IP 和中转节点" : "\(model.directWhitelist.count) 条 · " + model.directWhitelist.prefix(3).map { $0.hasPrefix("/") ? URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent : $0 }.joined(separator: "、") + (model.directWhitelist.count > 3 ? "…" : ""))
-                                .font(.system(size: 11)).foregroundStyle(Palette.text2).lineLimit(1).truncationMode(.tail)
-                        }
-                        Spacer(minLength: 8)
-                        Button("编辑") { editingWhitelist = true }.controlSize(.small).disabled(locked)
-                    }.padding(.horizontal, 16).padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .help("填入的域名（含子域名）、IP/网段与应用在所有模式下都直接使用本机网络，TCP 与 UDP 均放行，域名用国内 DNS 解析。")
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("仅走中转").font(.system(size: 13, weight: .semibold))
-                            Text("\(model.relayOnlyTargets.count) 条 · 跳过静态 IP，使用当前机场")
-                                .font(.system(size: 11)).foregroundStyle(Palette.text2).lineLimit(1)
-                        }
-                        Spacer(minLength: 8)
-                        Button("编辑") { editingRelayOnlyTargets = true }.controlSize(.small).disabled(locked)
-                            .accessibilityLabel("编辑仅走中转名单")
-                    }.padding(.horizontal, 16).padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .help("仅对原本使用静态出口的目标生效，直连规则优先。")
-                }
-                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
-                GridRow {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("绕过 TUN · 企业 VPN").font(.system(size: 13, weight: .semibold))
-                            Text(routeExcludeSummary)
-                                .font(.system(size: 11))
-                                .foregroundStyle(!model.routeExcludeError.isEmpty ? Palette.danger : (routeWarning ? Palette.warning : Palette.text2))
-                                .lineLimit(1).truncationMode(.tail)
-                        }
-                        Spacer(minLength: 8)
-                        Button("编辑") { editingRouteExclude = true }.controlSize(.small)
-                            .disabled(model.busy || model.recoveryNeeded)
-                    }.padding(.horizontal, 16).padding(.vertical, 11)
-                        .frame(maxWidth: .infinity, alignment: .leading).gridCellColumns(2)
-                        .help("支持 VPN 网关完整域名、IPv4 地址和网段。仅指定的网关域名使用真实地址，其他域名仍按原配置解析。")
-                }
-                Rectangle().fill(Palette.divider).frame(height: 1).gridCellColumns(2)
-                GridRow {
-                    chromeLanguageRow.gridCellColumns(2)
-                }
+                Rectangle().fill(Palette.divider).frame(height: 1)
+                chromeLanguageRow
             }.background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.border))
         }.alert(chromeRestartAlertTitle, isPresented: $confirmingChromeRestart) {
@@ -5667,18 +5647,58 @@ struct ContentView: View {
         return "内置私网 + \(model.routeExcludeCustom.count) 条自定义 · \(preview)\(suffix)"
     }
 
+    /// 构建「出口设置」双列中的开关型单元格，并固定弹性宽度以对齐中线。
+    /// - Parameters:
+    ///   - title: 设置项主标题。
+    ///   - detail: 单行副标题说明。
+    ///   - isOn: 当前开关状态。
+    ///   - enabled: 是否可交互。
+    ///   - action: 切换开关时触发的动作。
+    /// - Returns: 占据半宽列的标准开关单元格。
     private func settingRow(_ title: String, detail: String, isOn: Bool, enabled: Bool, action: @escaping () -> Void) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 13, weight: .semibold))
-                Text(detail).font(.system(size: 11)).foregroundStyle(Palette.text2).lineLimit(1)
+                Text(detail).font(.system(size: 11)).foregroundStyle(Palette.text2).lineLimit(1).truncationMode(.tail)
             }
             Spacer(minLength: 8)
             Toggle(title, isOn: Binding(get: { isOn }, set: { _ in action() }))
                 .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(Palette.accent)
         }.padding(.horizontal, 16).padding(.vertical, 11)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .disabled(!enabled).opacity(enabled ? 1 : 0.55)
+    }
+
+    /// 构建「出口设置」双列中的编辑型单元格，复用统一间距、单行截断与等宽中线约束。
+    /// - Parameters:
+    ///   - title: 设置项主标题。
+    ///   - detail: 单行摘要说明。
+    ///   - detailColor: 摘要文字颜色（告警或错误态可覆盖）。
+    ///   - buttonEnabled: 「编辑」按钮是否可点击。
+    ///   - accessibilityLabel: 可选的辅助功能按钮标签。
+    ///   - action: 点击「编辑」按钮时触发的动作。
+    /// - Returns: 占据半宽列的标准编辑单元格。
+    private func settingActionRow(
+        _ title: String,
+        detail: String,
+        detailColor: Color = Palette.text2,
+        buttonEnabled: Bool,
+        accessibilityLabel: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(detail).font(.system(size: 11)).foregroundStyle(detailColor).lineLimit(1).truncationMode(.tail)
+            }
+            Spacer(minLength: 8)
+            Button("编辑", action: action)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(!buttonEnabled)
+                .accessibilityLabel(accessibilityLabel ?? "编辑\(title)")
+        }.padding(.horizontal, 16).padding(.vertical, 11)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     /// 开关静态出口，重新开启时优先恢复上次选择。
