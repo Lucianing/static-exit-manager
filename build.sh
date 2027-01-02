@@ -3,8 +3,8 @@
 # 用法：[ARCH=arm64|x86_64] ./build.sh [目标目录]，默认按当前机器架构构建并安装到 /Applications。
 set -eu
 cd "$(dirname "$0")"
-VERSION=0.3.27
-BUILD=32
+VERSION=0.3.28
+BUILD=33
 HOST_ARCH="$(uname -m)"
 ARCH="${ARCH:-$HOST_ARCH}"
 case "$ARCH" in
