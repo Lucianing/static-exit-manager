@@ -53,14 +53,16 @@
 
 ## 系统要求
 
-- Apple Silicon（M 系列芯片）Mac
+- Apple Silicon（M 系列芯片）或 Intel（x86_64）Mac
 - macOS 14 及以上
 
 不需要另外安装 Python、Clash 或其他软件。
 
 ## 安装
 
-1. 在 [Releases](../../releases/latest) 下载 `StaticExitManager-<版本>-arm64.dmg`。
+1. 在 [Releases](../../releases/latest) 下载对应芯片的安装包：
+   - Apple Silicon（M 系列芯片）：`StaticExitManager-<版本>-arm64.dmg`
+   - Intel 芯片：`StaticExitManager-<版本>-x86_64.dmg`
 2. 打开 dmg，把「静态出口管理器个人版」拖进「应用程序」。
 3. 首次打开时，系统如果提示无法验证开发者，到「系统设置 → 隐私与安全性」，点页面下方的「仍要打开」。
 4. 在应用里点「安装网络服务」，输入一次电脑登录密码。

@@ -1,12 +1,19 @@
 #!/bin/zsh
 # 构建自包含应用：内置独立 Python、PyYAML、Mihomo 内核和网络服务安装文件，目标电脑无需 Python/Ruby。
-# 用法：./build.sh [目标目录]，默认安装到 /Applications。
+# 用法：[ARCH=arm64|x86_64] ./build.sh [目标目录]，默认按当前机器架构构建并安装到 /Applications。
 set -eu
 cd "$(dirname "$0")"
 VERSION=0.3.27
 BUILD=32
+HOST_ARCH="$(uname -m)"
+ARCH="${ARCH:-$HOST_ARCH}"
+case "$ARCH" in
+  arm64) UV_ARCH=aarch64 ;;
+  x86_64) UV_ARCH=x86_64 ;;
+  *) print -u2 "不支持的架构：$ARCH（仅支持 arm64 或 x86_64）"; exit 1 ;;
+esac
 # 显式指定应用和配套服务的最低系统版本，避免 swiftc 按构建机版本抬高运行要求。
-SWIFT_TARGET=arm64-apple-macosx14.0
+SWIFT_TARGET="${ARCH}-apple-macosx14.0"
 DEST="${1:-/Applications}"
 POLICY="/Library/Application Support/StaticExitManagerService/policy.json"
 
@@ -56,12 +63,36 @@ while [[ ! -e "$CHECK_DIR" && "$CHECK_DIR" != "/" ]]; do
 done
 [[ -w "$CHECK_DIR" ]] || { print -u2 "目标目录不可写：$DEST（非管理员请改用 ./build.sh \"\$HOME/Applications\"）"; exit 1; }
 # 独立 Python 来自 uv 管理的 python-build-standalone；也可用 PYTHON_HOME 指定解压后的根目录。
-PYTHON_HOME="${PYTHON_HOME:-$(dirname "$(dirname "$(realpath "$(uv python find --managed-python 3.12)")")")}"
-[[ -x "$PYTHON_HOME/bin/python3.12" ]] || { print -u2 "找不到独立 Python 3.12，请先执行 uv python install 3.12"; exit 1; }
-lipo -archs "$PYTHON_HOME/bin/python3.12" | grep -qw arm64 || { print -u2 "独立 Python 不是 arm64"; exit 1; }
-# 仓库只保存 Mihomo 官方发布压缩包；首次构建时解压，并按 vendor/manifest.json 校验。
-if [[ ! -x vendor/mihomo ]]; then gunzip -c vendor/mihomo.gz > vendor/mihomo; chmod +x vendor/mihomo; fi
-[[ "$(shasum -a 256 vendor/mihomo | cut -d ' ' -f 1)" == "$(sed -n 's/.*"mihomo": "\([0-9a-f]*\)".*/\1/p' vendor/manifest.json)" ]] || { print -u2 "vendor/mihomo 校验失败"; exit 1; }
+UV_SPEC="3.12"
+[[ "$ARCH" != "$HOST_ARCH" ]] && UV_SPEC="cpython-3.12-macos-${UV_ARCH}"
+if [[ -z "${PYTHON_HOME:-}" ]]; then
+  PYTHON_BIN=$(uv python find --managed-python "$UV_SPEC" 2>/dev/null || true)
+  if [[ -n "$PYTHON_BIN" ]]; then
+    PYTHON_HOME=$(dirname "$(dirname "$(realpath "$PYTHON_BIN")")")
+  fi
+fi
+
+if [[ -z "${PYTHON_HOME:-}" || ! -x "$PYTHON_HOME/bin/python3.12" ]]; then
+  print -u2 "找不到独立 Python 3.12（$ARCH），请先执行 uv python install $UV_SPEC"
+  exit 1
+fi
+
+lipo -archs "$PYTHON_HOME/bin/python3.12" | grep -qw "$ARCH" || { print -u2 "独立 Python 不是 $ARCH：$PYTHON_HOME/bin/python3.12"; exit 1; }
+
+# 仓库保存双架构 Mihomo 官方发布压缩包；首次构建时按目标架构解压，并按 vendor/manifest.json 校验。
+MIHOMO_BIN="vendor/mihomo-$ARCH"
+MIHOMO_GZ="vendor/mihomo-$ARCH.gz"
+[[ -f "$MIHOMO_GZ" ]] || { print -u2 "找不到 $MIHOMO_GZ"; exit 1; }
+if [[ ! -x "$MIHOMO_BIN" ]]; then
+  gunzip -c "$MIHOMO_GZ" > "$MIHOMO_BIN"
+  chmod +x "$MIHOMO_BIN"
+fi
+
+MIHOMO_EXPECTED=$(sed -n "s/.*\"mihomo-$ARCH\": \"\\([0-9a-f]*\\)\".*/\\1/p" vendor/manifest.json)
+[[ -n "$MIHOMO_EXPECTED" && "$(shasum -a 256 "$MIHOMO_BIN" | cut -d ' ' -f 1)" == "$MIHOMO_EXPECTED" ]] || {
+  print -u2 "$MIHOMO_BIN 校验失败"
+  exit 1
+}
 STAGE=$(mktemp -d /tmp/static-exit-standalone.XXXXXX)
 STAGED=''
 cleanup_build() {
@@ -80,7 +111,8 @@ cp backend.py "$RES/backend.py"
 cp -R vendor/pylib/yaml vendor/pylib/LICENSE-pyyaml "$RES/pylib/"
 # 图标由 make_icon.swift 生成并随源码保存；重新设计后执行 swift make_icon.swift Assets。
 cp Assets/AppIcon.icns "$RES/AppIcon.icns"
-cp vendor/mihomo vendor/LICENSE-mihomo "$RES/"
+cp "$MIHOMO_BIN" "$RES/mihomo"
+cp vendor/LICENSE-mihomo "$RES/"
 cp vendor/geodata/geosite.dat vendor/geodata/Country.mmdb "$RES/geodata/"
 cp service-scripts/install.sh "$RES/service/install.sh"
 cp service-scripts/update.sh "$RES/update.sh"
@@ -98,8 +130,31 @@ cp "$PYTHON_HOME/lib/python3.12/LICENSE.txt" "$PY/LICENSE-python.txt"
 # 独立 Python 的配置和字节码会记录构建机路径（含用户名）：配置改为中性前缀，字节码在应用包内用中性路径重新编译。
 NEUTRAL=/opt/static-exit-python
 sed -i '' "s|$PYTHON_HOME|$NEUTRAL|g" "$PY/lib/python3.12/_sysconfigdata__darwin_darwin.py"
-"$PY/bin/python3" -I -B -m compileall -q -f -j 0 -s "$PY" -p "$NEUTRAL" "$PY/lib/python3.12" >/dev/null
-"$PY/bin/python3" -I -B -m compileall -q -f -s "$RES/pylib" -p "$NEUTRAL/pylib" "$RES/pylib" >/dev/null
+
+# 跨架构构建时优先使用构建机同版本本机 Python 生成 .pyc，不依赖 Rosetta 2。
+COMPILE_PYTHON="$PY/bin/python3"
+if [[ "$ARCH" != "$HOST_ARCH" ]]; then
+  case "$HOST_ARCH" in
+    arm64) HOST_UV_ARCH=aarch64 ;;
+    x86_64) HOST_UV_ARCH=x86_64 ;;
+    *) HOST_UV_ARCH="" ;;
+  esac
+
+  if [[ -n "$HOST_UV_ARCH" ]]; then
+    HOST_PYTHON=$(uv python find --managed-python "cpython-3.12-macos-${HOST_UV_ARCH}" 2>/dev/null || true)
+    if [[ -n "$HOST_PYTHON" && -x "$HOST_PYTHON" ]] && lipo -archs "$HOST_PYTHON" | grep -qw "$HOST_ARCH"; then
+      COMPILE_PYTHON="$HOST_PYTHON"
+    fi
+  fi
+fi
+
+if ! "$COMPILE_PYTHON" -I -B -c "" 2>/dev/null; then
+  print -u2 "当前构建机无法执行 $COMPILE_PYTHON 来编译字节码，请先执行 uv python install 3.12 安装本机 Python 3.12"
+  exit 1
+fi
+
+"$COMPILE_PYTHON" -I -B -m compileall -q -f -j 0 -s "$PY" -p "$NEUTRAL" "$PY/lib/python3.12" >/dev/null
+"$COMPILE_PYTHON" -I -B -m compileall -q -f -s "$RES/pylib" -p "$NEUTRAL/pylib" "$RES/pylib" >/dev/null
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -119,11 +174,24 @@ cat > "$RES/service/local.staticexit.network.plist" <<'PLIST'
 <key>AbandonProcessGroup</key><false/>
 </dict></plist>
 PLIST
+# 核对主程序与资源目录内全部 Mach-O（含核心二进制与 Python 扩展）均包含目标架构，防止混包。
+if ! lipo -archs "$APP/Contents/MacOS/StaticExitManager" | grep -qw "$ARCH"; then
+  print -u2 "产物架构不匹配（期望 $ARCH）：$APP/Contents/MacOS/StaticExitManager"
+  exit 1
+fi
+
 xattr -cr "$APP"
-# 临时签名：先签内部每个 Mach-O，再签整个应用。服务策略在目标电脑安装时按这份签名生成。
-find "$RES" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -u+x \) -print0 | while IFS= read -r -d '' file; do
-  if file -b "$file" | grep -q '^Mach-O'; then codesign --force --sign - "$file"; fi
-done
+# 临时签名：先校验并签内部每个 Mach-O，再签整个应用。服务策略在目标电脑安装时按这份签名生成。
+while IFS= read -r -d '' file; do
+  if file -b "$file" | grep -q '^Mach-O'; then
+    if ! lipo -archs "$file" | grep -qw "$ARCH"; then
+      print -u2 "产物架构不匹配（期望 $ARCH）：$file"
+      exit 1
+    fi
+
+    codesign --force --sign - "$file"
+  fi
+done < <(find "$RES" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -u+x \) -print0)
 codesign --force --sign - "$APP"
 
 mkdir -p "$DEST"

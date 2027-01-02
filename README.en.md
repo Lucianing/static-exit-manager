@@ -53,14 +53,16 @@ Many services judge account risk by IP address, and switching IPs too often can 
 
 ## Requirements
 
-- Mac with Apple Silicon (M-series chip)
+- Mac with Apple Silicon (M-series) or Intel (x86_64) processor
 - macOS 14 or later
 
 Nothing else to install: no Python, Clash or other software is needed.
 
 ## Installation
 
-1. Download `StaticExitManager-<version>-arm64.dmg` from [Releases](../../releases/latest).
+1. Download the installer matching your Mac from [Releases](../../releases/latest):
+   - Apple Silicon (M-series): `StaticExitManager-<version>-arm64.dmg`
+   - Intel: `StaticExitManager-<version>-x86_64.dmg`
 2. Open the dmg and drag the app into Applications.
 3. If macOS says the developer cannot be verified the first time you open it, go to System Settings → Privacy & Security and click "Open Anyway" near the bottom of the page.
 4. In the app, click "安装网络服务" (Install Network Service) and enter your login password once.

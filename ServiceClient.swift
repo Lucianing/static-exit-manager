@@ -129,7 +129,7 @@ private func cleanStaleUserRuntimeState() {
 
     // 新版只由管理器按重装前确认过的任务 ID 清理。此处兼容旧版固定文件名，保留回执和无关 DMG。
     if let updates = try? manager.contentsOfDirectory(at: UpdateStore.directory, includingPropertiesForKeys: nil) {
-        let legacyName = #"^StaticExitManager-[0-9]+(?:\.[0-9]+){0,3}-arm64\.dmg\z"#
+        let legacyName = #"^StaticExitManager-[0-9]+(?:\.[0-9]+){0,3}-(?:arm64|x86_64)\.dmg\z"#
         for item in updates where item.lastPathComponent.range(of: legacyName, options: .regularExpression) != nil {
             unlink(item.path)
         }

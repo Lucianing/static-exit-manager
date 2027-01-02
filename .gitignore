@@ -8,4 +8,6 @@ dist/
 docs/superpowers/
 performance-results/
 vendor/mihomo
+vendor/mihomo-arm64
+vendor/mihomo-x86_64
 NOTES.local.md

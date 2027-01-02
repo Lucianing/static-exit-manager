@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import plistlib
 import re
 import secrets
@@ -6101,7 +6102,73 @@ UPDATE_PAGE = f'https://github.com/{UPDATE_REPO}/releases'
 UPDATE_HOSTS = ('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
 UPDATE_CHECK_SECONDS = 24 * 3600
 UPDATE_MAX_BYTES = 300 * 1024 * 1024
+UPDATE_ARCH_ALIASES = {
+    'arm64': 'arm64',
+    'aarch64': 'arm64',
+    'x86_64': 'x86_64',
+    'amd64': 'x86_64',
+}
 
+def update_arch():
+    """返回当前应用运行架构对应的安装包后缀。
+
+    :return: 归一化后的架构标识（'arm64' 或 'x86_64'）。
+    :raises RuntimeError: 当前处理器架构不在支持范围内。
+    """
+    machine = platform.machine().lower()
+    arch = UPDATE_ARCH_ALIASES.get(machine)
+    if arch is None:
+        raise RuntimeError(f'不支持当前处理器架构：{machine or "unknown"}。')
+
+    return arch
+
+def update_asset_filename(version):
+    """构造指定版本和当前运行架构对应的 Release 安装包文件名。
+
+    :param version: 不含标签前缀的版本字符串。
+    :return: 对应的 DMG 文件名。
+    """
+    return f'StaticExitManager-{version}-{update_arch()}.dmg'
+
+def release_note_sha256(notes, filename):
+    """从发布说明中提取指定安装包的 SHA-256 摘要，避免双包发布时错拿另一架构的校验值。
+
+    :param notes: GitHub Release 正文文本。
+    :param filename: 目标安装包文件名。
+    :return: 匹配到的小写 64 位 SHA-256 字符串；无法唯一确定时返回 None。
+    """
+    # 仅采信与目标文件名同行且同行唯一出现的摘要，避免单行并列双架构哈希时误取首项。
+    name_pattern = re.compile(rf'(?<![A-Za-z0-9._-]){re.escape(filename)}(?![A-Za-z0-9._-])')
+    matched_digests = set()
+    for line in notes.splitlines():
+        if not name_pattern.search(line):
+            continue
+
+        line_digests = {match.lower() for match in re.findall(r'\b([0-9a-fA-F]{64})\b', line)}
+        if len(line_digests) > 1:
+            return None
+
+        matched_digests.update(line_digests)
+
+    if len(matched_digests) == 1:
+        return next(iter(matched_digests))
+
+    if len(matched_digests) > 1:
+        return None
+
+    # 正文已点名其他安装包文件名时禁止回退，避免仅标注另一架构摘要时错配。
+    mentioned_dmgs = set(
+        re.findall(r'(?<![A-Za-z0-9._-])StaticExitManager-[A-Za-z0-9._-]+\.dmg(?![A-Za-z0-9._-])', notes)
+    )
+    if mentioned_dmgs - {filename}:
+        return None
+
+    # 未按文件名标注时，仅当正文全局唯一存在一个摘要才回退采用（兼容旧单包发布说明）。
+    unique = {match.lower() for match in re.findall(r'\b([0-9a-fA-F]{64})\b', notes)}
+    if len(unique) == 1:
+        return next(iter(unique))
+
+    return None
 
 def app_version():
     import plistlib
@@ -6139,7 +6206,7 @@ def validate_update_url(url, version, tag=None):
         version_tuple(version)
 
     tags = (tag,) if tag is not None else (version, f'v{version}', f'V{version}')
-    filename = f'StaticExitManager-{version}-arm64.dmg'
+    filename = update_asset_filename(version)
     if not any(url == f'{UPDATE_PAGE}/download/{item}/{filename}' for item in tags):
         raise ValueError('新版本安装包的 GitHub 下载地址无效。')
 
@@ -6190,8 +6257,8 @@ def check_update(force=False):
     if version_tuple(latest) <= version_tuple(current):
         return {'available': False, 'current': current, 'latest': latest, 'page': page}
 
-    # 同一发布可以附带其他版本的文件，缺少目标包时不能将其当成已是最新。
-    filename = f'StaticExitManager-{latest}-arm64.dmg'
+    # 同一发布可以附带多架构或其他版本文件，缺少当前架构的目标包时不能当成已是最新。
+    filename = update_asset_filename(latest)
     asset = next((item for item in release.get('assets', []) if item.get('name') == filename), None)
     if asset is None:
         raise RuntimeError(f'新版本缺少安装包 {filename}。')
@@ -6202,18 +6269,16 @@ def check_update(force=False):
     if size > UPDATE_MAX_BYTES:
         raise RuntimeError('新版本安装包超出 300 MiB 大小限制。')
 
-    # GitHub 未提供合法的资产摘要时，沿用发布说明中的 SHA-256。
+    # GitHub 未提供合法的资产摘要时，按目标文件名从发布说明中提取对应 SHA-256。
     notes = str(release.get('body') or '')
-    digest = re.fullmatch(r'sha256:([0-9a-f]{64})', str(asset.get('digest') or ''), re.IGNORECASE)
-    if not digest:
-        digest = re.search(r'\b([0-9a-fA-F]{64})\b', notes)
-
-    if not digest:
+    digest_match = re.fullmatch(r'sha256:([0-9a-f]{64})', str(asset.get('digest') or ''), re.IGNORECASE)
+    sha256 = digest_match.group(1).lower() if digest_match else release_note_sha256(notes, filename)
+    if not sha256:
         raise RuntimeError('新版本缺少 SHA-256 校验值，已停止更新。')
 
     # 弹窗滚动展示完整发布说明，避免截断列表、代码块或行内格式。
     return {'available': True, 'current': current, 'latest': latest, 'notes': notes, 'url': url,
-            'sha256': digest.group(1).lower(), 'size': size if size > 0 else None, 'page': page}
+            'sha256': sha256, 'size': size if size > 0 else None, 'page': page}
 
 class UpdateDownloadError(RuntimeError):
     """保留可展示的下载失败分类，避免把重定向地址或底层异常写进事件。"""

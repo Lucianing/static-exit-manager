@@ -106,6 +106,21 @@ enum UpdateInstaller {
         identity(app.appendingPathComponent("Contents/MacOS/StaticExitManager"))
     }
 
+    /// 检查候选应用主程序是否包含当前进程运行架构，防止跨架构误替换。
+    /// - Parameter app: 候选应用包目录。
+    /// - Returns: 包含当前运行架构时为 true。
+    private static func matchesCurrentArchitecture(_ app: URL) -> Bool {
+        #if arch(arm64)
+        let expected = NSNumber(value: NSBundleExecutableArchitectureARM64)
+        #elseif arch(x86_64)
+        let expected = NSNumber(value: NSBundleExecutableArchitectureX86_64)
+        #else
+        return false
+        #endif
+
+        return Bundle(url: app)?.executableArchitectures?.contains(expected) == true
+    }
+
     /// 按发布检查使用的一至四段十进制版本号判断是否可升级。
     /// - Parameters:
     ///   - version: 安装包的目标版本。
@@ -184,8 +199,14 @@ enum UpdateInstaller {
                     continuation.resume(with: Result { try runPrepare(package, runner: runner) })
                 }
             }
-            guard let candidateIdentity = executableIdentity(directory.appendingPathComponent("candidate.app")) else {
+            let candidateURL = directory.appendingPathComponent("candidate.app")
+            guard let candidateIdentity = executableIdentity(candidateURL) else {
                 throw UpdateInstallError.redownload("无法确认新版应用的主程序，请重新下载。")
+            }
+
+            // 使用 Foundation 原生读取候选包架构，避免调用命令行工具触发系统弹窗。
+            guard matchesCurrentArchitecture(candidateURL) else {
+                throw UpdateInstallError.redownload("更新包与当前电脑架构不匹配，请重新下载。")
             }
 
             // 先独占交接记录再请求停连，其他副本在停连和脚本接手之间也不能重启连接。
